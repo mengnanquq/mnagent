@@ -15,6 +15,7 @@ import (
 	"github.com/mengnanquq/mnagent/internal/config"
 	"github.com/mengnanquq/mnagent/internal/dep"
 	"github.com/mengnanquq/mnagent/internal/model"
+	"github.com/mengnanquq/mnagent/internal/probe"
 	"github.com/mengnanquq/mnagent/internal/runner"
 	"github.com/mengnanquq/mnagent/internal/updater"
 )
@@ -133,6 +134,13 @@ func handleDiagCLI(cfg *config.Config, log *slog.Logger) error {
 
 	// 7. 接入凭据状态
 	fmt.Println("----------------------------------------------------------------")
+	// 探针能力列表：服务端据此判断能否下发 v2 参数（如指定 DNS 服务器）。
+	// 与凭据无关，放在凭据之前便于现场粘贴工单时一眼看到。
+	if feats := probe.Capabilities(); len(feats) > 0 {
+		fmt.Printf("  • 探针能力:   🟢 %s\n", strings.Join(feats, ", "))
+	} else {
+		fmt.Println("  • 探针能力:   ⚪️ 仅基础能力 (未上报 v2 特性)")
+	}
 	if cfg.Tokens != nil {
 		if tok, err := cfg.Tokens.Get(); err == nil && tok != "" {
 			fmt.Printf("  • 接入凭据:   🟢 %s\n", tokenDiagSummary(cfg.Tokens.From, tok))

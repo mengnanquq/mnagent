@@ -21,6 +21,7 @@ import (
 
 	"github.com/mengnanquq/mnagent/internal/config"
 	"github.com/mengnanquq/mnagent/internal/model"
+	"github.com/mengnanquq/mnagent/internal/probe"
 )
 
 // Version 是当前客户端版本。
@@ -45,8 +46,11 @@ type Client struct {
 	baseURL string
 	host    string
 	version string
-	tokens  *config.TokenSource
-	http    *http.Client
+	// features 是本探针上报给服务端的能力列表（来自 probe.Capabilities），
+	// 构造时固定，不进动态配置：能力集随二进制版本变化。
+	features []string
+	tokens   *config.TokenSource
+	http     *http.Client
 	// results 使用独立客户端：/results 可能上传 16MB，慢速网络下不能沿用长轮询的短超时。
 	resultsHTTP        *http.Client
 	resultTimeout      time.Duration // 单次上传超时
@@ -117,6 +121,7 @@ func New(cfg *config.Config) *Client {
 	return &Client{
 		baseURL:      cfg.BotURL,
 		version:      Version,
+		features:     probe.Capabilities(),
 		tokens:       cfg.Tokens,
 		wsAckTimeout: 10 * time.Second,
 		http: &http.Client{
@@ -327,6 +332,11 @@ func (c *Client) Heartbeat(ctx context.Context) error {
 	return fmt.Errorf("心跳失败：%s %s", resp.Status, readSnippet(resp.Body))
 }
 
+// featuresHeader 返回 X-Agent-Features 头的值（逗号分隔的能力列表）。
+func (c *Client) featuresHeader() string {
+	return strings.Join(c.features, ",")
+}
+
 // do 发送一次带鉴权头的请求（长轮询等短请求共用默认客户端）。
 func (c *Client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	return c.doWith(c.http, ctx, method, path, body)
@@ -350,6 +360,9 @@ func (c *Client) doWith(cli *http.Client, ctx context.Context, method, path stri
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "mnagent/"+c.version)
 	req.Header.Set("X-Agent-Version", c.version)
+	if feats := c.featuresHeader(); feats != "" {
+		req.Header.Set("X-Agent-Features", feats)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

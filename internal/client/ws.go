@@ -46,12 +46,14 @@ var errNoWS = errors.New("websocket 未连接")
 
 // wsMessage 与机器人侧 internal/agent 的消息信封保持一致。
 type wsMessage struct {
-	Type     string          `json:"type"`
-	ID       string          `json:"id,omitempty"`       // ack：机器人已收到的结果 ID
-	Features []string        `json:"features,omitempty"` // hello：机器人支持的协议特性
-	Job      *model.Job      `json:"job,omitempty"`
-	Result   *model.Result   `json:"result,omitempty"`
-	Progress *model.Progress `json:"progress,omitempty"`
+	Type         string          `json:"type"`
+	ID           string          `json:"id,omitempty"`           // ack：机器人已收到的结果 ID
+	Features     []string        `json:"features,omitempty"`     // hello：机器人支持的协议特性
+	Capabilities []string        `json:"capabilities,omitempty"` // meta：本探针支持的特性列表
+	Version      string          `json:"version,omitempty"`      // meta：探针版本
+	Job          *model.Job      `json:"job,omitempty"`
+	Result       *model.Result   `json:"result,omitempty"`
+	Progress     *model.Progress `json:"progress,omitempty"`
 }
 
 func wsDisabledByEnv() bool {
@@ -154,6 +156,9 @@ func (c *Client) dialWS(ctx context.Context) (*websocket.Conn, int, error) {
 	h.Set("Authorization", "Bearer "+token)
 	h.Set("User-Agent", "mnagent/"+c.version)
 	h.Set("X-Agent-Version", c.version)
+	if feats := c.featuresHeader(); feats != "" {
+		h.Set("X-Agent-Features", feats)
+	}
 	dctx, cancel := context.WithTimeout(ctx, wsHandshakeTimeout)
 	defer cancel()
 	conn, resp, err := websocket.Dial(dctx, c.baseURL+"/ws", &websocket.DialOptions{
@@ -179,6 +184,9 @@ func (c *Client) serveWS(ctx context.Context, conn *websocket.Conn) {
 	c.wsAck.Store(false) // 等机器人 hello 声明支持后再启用结果确认
 	c.ws.Store(conn)
 	go c.wsRejectLoop(cctx)
+	// 连接建立后立即上报 meta（版本 + 能力列表）：服务端据此判断能否下发 v2 参数。
+	// 写失败不特殊处理：说明连接已不可用，由读循环报错触发重连。
+	go c.sendWSMeta(cctx)
 	defer func() {
 		c.ws.CompareAndSwap(conn, nil)
 		if ctx.Err() != nil {
@@ -336,6 +344,14 @@ func (c *Client) wsRejectLoop(ctx context.Context) {
 			cancel()
 			c.wsRejectBusy.Add(-1)
 		}
+	}
+}
+
+// sendWSMeta 在长连接建立后上报探针版本与能力列表（服务端据此做能力协商）。
+// 写失败不重试：说明连接已不可用，由读循环报错触发重连，重连后会重新上报。
+func (c *Client) sendWSMeta(ctx context.Context) {
+	if err := c.wsSend(ctx, wsMessage{Type: "meta", Version: c.version, Capabilities: c.features}); err != nil && ctx.Err() == nil {
+		slog.Debug("上报探针能力失败", "error", err)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -178,6 +179,7 @@ func runWithContext(ctx context.Context, args []string) error {
 	}
 	log.Info("mnagent 已启动",
 		"version", version, "bot", cfg.BotURL,
+		"capabilities", strings.Join(probe.Capabilities(), ","),
 		"nexttrace", cfg.Binary, "miaospeed", cfg.MiaospeedBinary,
 		"token_from", tokenFrom,
 		"poll_timeout", cfg.PollTimeout, "result_timeout", cfg.ResultTimeout, "auto_update", cfg.AutoUpdate)

@@ -112,7 +112,8 @@ func (a *Agent) execute(ctx context.Context, job model.Job) {
 	run := a.runner.Run(taskCtx, job)
 	output, errText, exitCode := run.Output, run.ErrText, run.ExitCode
 
-	res := model.Result{ID: job.ID, Kind: probe.ProbeKind(job), Output: output, ExitCode: exitCode, Error: errText, Data: run.Data}
+	res := model.Result{ID: job.ID, Kind: probe.ProbeKind(job), Output: output, ExitCode: exitCode, Error: errText, Data: run.Data,
+		Features: probe.JobFeatures(job)}
 	a.dedupStore().complete(job.ID, &res)
 	// 回传不依赖任务上下文：即使任务超时或进程正在退出，也尽量让机器人拿到结果，
 	// 否则用户要一直等到超时。

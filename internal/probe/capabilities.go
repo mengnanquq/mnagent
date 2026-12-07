@@ -1,0 +1,65 @@
+package probe
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/mengnanquq/mnagent/internal/model"
+)
+
+// 探针能力（特性）名。服务端据此判断能否下发 v2 参数：老探针不认识新字段会静默
+// 忽略，把 v2 参数当默认值执行（例如把 DNS 服务器参数忽略成系统解析器），
+// 结果语义错误但表面上「成功」，所以能力上报是强制的兼容闸门。
+//
+// 命名与机器人侧 backend-plan §3.3 的特性表一致。
+const (
+	// FeatureDNSv2：可指定 DNS 服务器、支持 ANY 与非系统解析器记录类型。
+	FeatureDNSv2 = "probe.dns.v2"
+	// FeaturePingv2：ping 逐包明细（seq/rtt/ttl）与标准差。
+	FeaturePingv2 = "probe.ping.v2"
+	// FeatureHTTPv2 / FeatureMTRv1 已定义契约但探针侧尚未实现，
+	// 只在实现完成并通过测试后才可加入 Capabilities() 返回列表。
+	FeatureHTTPv2 = "probe.http.v2"
+	FeatureMTRv1  = "probe.mtr.v1"
+)
+
+// capabilities 是本二进制实际实现并可安全使用的特性列表。
+//
+// 只有真正实现且测试覆盖的能力才能出现在这里：一旦上报，服务端就会把对应 v2
+// 参数下发给该探针，漏做或半成品会导致「静默按默认参数执行」的错误结果。
+// probe.dns.v2 / probe.ping.v2 在本分支（feat/boce-probe-v2）内实现，
+// 只有实现并测试通过的版本才会发版；probe.http.v2 / probe.mtr.v1 尚未实现，
+// 因此在实现完成前绝不能出现在这里。
+var capabilities = []string{
+	FeatureDNSv2,
+	FeaturePingv2,
+}
+
+// Capabilities 返回本探针已实现的能力列表（只读副本，调用方可随意修改）。
+// 结果顺序固定，便于服务端与日志比对。
+func Capabilities() []string {
+	return slices.Clone(capabilities)
+}
+
+// CapabilitiesHeader 返回用于 HTTP 请求头 X-Agent-Features 的逗号分隔串。
+func CapabilitiesHeader() string {
+	return strings.Join(capabilities, ",")
+}
+
+// supportsFeature 判断本探针是否具备某个特性。
+func supportsFeature(name string) bool {
+	return slices.Contains(capabilities, name)
+}
+
+// JobFeatures 返回执行该任务时实际生效的特性名，供结果回传（便于服务端排障）。
+// 只按任务实际用到的 v2 参数判定，普通任务返回空（omitempty 不产生额外字段）。
+func JobFeatures(job model.Job) []string {
+	var feats []string
+	if job.DNS != nil && strings.TrimSpace(job.DNS.Server) != "" && supportsFeature(FeatureDNSv2) {
+		feats = append(feats, FeatureDNSv2)
+	}
+	if supportsFeature(FeaturePingv2) && ProbeKind(job) == KindPing {
+		feats = append(feats, FeaturePingv2)
+	}
+	return feats
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/mengnanquq/mnagent/internal/model"
+	"github.com/mengnanquq/mnagent/internal/probe"
 )
 
 // 既有 HTTP 用例默认关闭 WebSocket，避免测试服务器收到 /ws 握手。
@@ -953,5 +954,108 @@ func TestClientSendResultLargeBypassesWS(t *testing.T) {
 	case <-wsResults:
 		t.Fatal("超过 256KB 的结果不应再走 WebSocket")
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestClientWSReportsCapabilities 验证长连接建立后立即上报 meta（版本 + 能力列表），
+// 且握手请求带 X-Agent-Features 头——服务端据此决定能否下发 v2 参数。
+func TestClientWSReportsCapabilities(t *testing.T) {
+	type handshake struct {
+		features string
+		version  string
+	}
+	hs := make(chan handshake, 1)
+	got := make(chan wsMessage, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ws" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		hs <- handshake{features: r.Header.Get("X-Agent-Features"), version: r.Header.Get("X-Agent-Version")}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m wsMessage
+			if json.Unmarshal(data, &m) == nil {
+				got <- m
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cli := newWSClient(srv.URL)
+	cli.version = "v9.9.9-test"
+	cli.startWS(ctx)
+
+	select {
+	case h := <-hs:
+		if !strings.Contains(h.features, probe.FeatureDNSv2) || !strings.Contains(h.features, probe.FeaturePingv2) {
+			t.Fatalf("握手 X-Agent-Features 缺少能力列表: %q", h.features)
+		}
+		if h.version != "v9.9.9-test" {
+			t.Fatalf("X-Agent-Version = %q", h.version)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("未收到 WebSocket 握手")
+	}
+
+	select {
+	case m := <-got:
+		if m.Type != "meta" {
+			t.Fatalf("首条消息应为 meta，实际 %q", m.Type)
+		}
+		if m.Version != "v9.9.9-test" {
+			t.Fatalf("meta.version = %q", m.Version)
+		}
+		raw, _ := json.Marshal(m)
+		if !strings.Contains(string(raw), `"capabilities"`) {
+			t.Fatalf("meta 消息缺少 capabilities 字段: %s", raw)
+		}
+		if len(m.Capabilities) != len(probe.Capabilities()) {
+			t.Fatalf("meta.capabilities = %v", m.Capabilities)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("未收到 meta 消息")
+	}
+}
+
+// TestClientHTTPFeaturesHeader 验证 HTTP 路径（长轮询/心跳/结果）都带 X-Agent-Features。
+func TestClientHTTPFeaturesHeader(t *testing.T) {
+	seen := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.URL.Path + "|" + r.Header.Get("X-Agent-Features")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	cli := New(testConfig(srv.URL, nil))
+	if _, err := cli.poll(context.Background()); err != nil {
+		t.Fatalf("poll 失败: %v", err)
+	}
+	if err := cli.heartbeat(context.Background()); err != nil {
+		t.Fatalf("heartbeat 失败: %v", err)
+	}
+	for _, want := range []string{"/jobs", "/heartbeat"} {
+		select {
+		case got := <-seen:
+			if !strings.HasPrefix(got, want+"|") {
+				t.Fatalf("请求顺序异常，期望 %s，实际 %s", want, got)
+			}
+			if feats := strings.TrimPrefix(got, want+"|"); !strings.Contains(feats, probe.FeatureDNSv2) {
+				t.Fatalf("%s 的 X-Agent-Features 缺少能力: %q", want, feats)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("未收到 %s 请求", want)
+		}
 	}
 }
