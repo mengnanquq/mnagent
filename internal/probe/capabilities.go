@@ -17,22 +17,24 @@ const (
 	FeatureDNSv2 = "probe.dns.v2"
 	// FeaturePingv2：ping 逐包明细（seq/rtt/ttl）与标准差。
 	FeaturePingv2 = "probe.ping.v2"
-	// FeatureHTTPv2 / FeatureMTRv1 已定义契约但探针侧尚未实现，
-	// 只在实现完成并通过测试后才可加入 Capabilities() 返回列表。
+	// FeatureHTTPv2：可指定 method/headers/cookie/dns_server/insecure/跳转控制/
+	// 下载字节/全量响应头，并输出阶段互斥计时。
 	FeatureHTTPv2 = "probe.http.v2"
-	FeatureMTRv1  = "probe.mtr.v1"
+	// FeatureMTRv1 已定义契约但探针侧尚未实现（C1），实现完成前不得加入 capabilities。
+	FeatureMTRv1 = "probe.mtr.v1"
 )
 
 // capabilities 是本二进制实际实现并可安全使用的特性列表。
 //
 // 只有真正实现且测试覆盖的能力才能出现在这里：一旦上报，服务端就会把对应 v2
 // 参数下发给该探针，漏做或半成品会导致「静默按默认参数执行」的错误结果。
-// probe.dns.v2 / probe.ping.v2 在本分支（feat/boce-probe-v2）内实现，
-// 只有实现并测试通过的版本才会发版；probe.http.v2 / probe.mtr.v1 尚未实现，
-// 因此在实现完成前绝不能出现在这里。
+// probe.dns.v2 / probe.ping.v2 / probe.http.v2 在本分支（feat/boce-*）内实现，
+// 只有实现并测试通过的版本才会发版；probe.mtr.v1 尚未实现，因此在实现完成前
+// 绝不能出现在这里。
 var capabilities = []string{
 	FeatureDNSv2,
 	FeaturePingv2,
+	FeatureHTTPv2,
 }
 
 // Capabilities 返回本探针已实现的能力列表（只读副本，调用方可随意修改）。
@@ -60,6 +62,9 @@ func JobFeatures(job model.Job) []string {
 	}
 	if supportsFeature(FeaturePingv2) && ProbeKind(job) == KindPing {
 		feats = append(feats, FeaturePingv2)
+	}
+	if job.HTTP != nil && ProbeKind(job) == KindHTTP && supportsFeature(FeatureHTTPv2) {
+		feats = append(feats, FeatureHTTPv2)
 	}
 	return feats
 }

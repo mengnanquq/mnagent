@@ -29,12 +29,12 @@ func TestCapabilitiesHeaderMatchesList(t *testing.T) {
 // TestImplementedCapabilities 守护「只有实现完成的能力才允许上报」。
 // 新增能力时同步更新本用例，避免把未实现的 v2 参数暴露给服务端（会导致静默按默认值执行）。
 func TestImplementedCapabilities(t *testing.T) {
-	for _, name := range []string{FeatureDNSv2, FeaturePingv2} {
+	for _, name := range []string{FeatureDNSv2, FeaturePingv2, FeatureHTTPv2} {
 		if !supportsFeature(name) {
 			t.Fatalf("已实现的能力 %s 未上报", name)
 		}
 	}
-	for _, name := range []string{FeatureHTTPv2, FeatureMTRv1} {
+	for _, name := range []string{FeatureMTRv1} {
 		if supportsFeature(name) {
 			t.Fatalf("未实现的 %s 不应上报", name)
 		}
@@ -56,5 +56,13 @@ func TestJobFeatures(t *testing.T) {
 	job.DNS.Server = ""
 	if feats := JobFeatures(job); len(feats) != 0 {
 		t.Fatalf("走系统解析器的 dns 任务不应带 v2 特性，实际 %+v", feats)
+	}
+
+	httpJob := model.Job{Kind: KindHTTP, Target: "https://example.com/", HTTP: &model.HTTPOptions{Method: "GET"}}
+	if feats := JobFeatures(httpJob); len(feats) != 1 || feats[0] != FeatureHTTPv2 {
+		t.Fatalf("带 http 参数的 http 任务应带 %s，实际 %+v", FeatureHTTPv2, feats)
+	}
+	if feats := JobFeatures(model.Job{Kind: KindHTTP, Target: "https://example.com/"}); len(feats) != 0 {
+		t.Fatalf("老 http 任务不应带 v2 特性，实际 %+v", feats)
 	}
 }
