@@ -83,6 +83,8 @@ type LatencyReport struct {
 // TTLAvailable 表示本次回包能否拿到 TTL：只有原始套接字（CAP_NET_RAW）路径、
 // 或内核允许在 ping socket 上开启 IP_RECVTTL 时才有值；拿不到时为 false 且 ttl 省略，
 // 不视作失败（非特权模式是合法降级）。
+// 注意：Linux 上非特权的 udp4 ping socket 同样支持 IP_RECVTTL，即不一定要 CAP_NET_RAW
+// 才能拿到 TTL——能否开启控制消息由 newPingConn 探测后决定，不按套接字类型硬编码。
 type PingPacket struct {
 	Seq          int     `json:"seq"`
 	RTTMs        float64 `json:"rtt_ms"`
@@ -351,6 +353,8 @@ type icmpPingConn struct {
 }
 
 // newPingConn 包装 ICMP 套接字；无法开启控制消息时静默降级为无 TTL（不报错）。
+// 是否启用与套接字是原始套接字还是非特权 ping socket 无关：Linux 的 udp4 ping socket
+// 也能通过 IP_RECVTTL 拿到回包 TTL，所以这里直接尝试开启 ipv4.FlagTTL，失败才降级。
 func newPingConn(conn *icmp.PacketConn, isV6 bool) *icmpPingConn {
 	c := &icmpPingConn{conn: conn}
 	if isV6 {
@@ -1102,16 +1106,18 @@ func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport,
 		return DNSReport{}, errors.New("缺少查询域名")
 	}
 	recordType := strings.ToUpper(strings.TrimSpace(job.Query))
-	if recordType == "" && job.DNS != nil {
-		// 记录类型也可以只走 v2 字段；老服务端只用 job.Query，行为不受影响。
+	server := ""
+	if job.DNS != nil {
+		server = strings.TrimSpace(job.DNS.Server)
+	}
+	if recordType == "" && server != "" {
+		// 记录类型也可以只走 v2 字段；但这只在直连模式下生效：
+		// 没有 dns.server 时必须逐字节沿用旧路径（只看 job.Query），
+		// 否则老服务端下发的 dns 参数会静默改变系统解析器的查询类型。
 		recordType = strings.ToUpper(strings.TrimSpace(job.DNS.RecordType))
 	}
 	if recordType == "" {
 		recordType = "ALL"
-	}
-	server := ""
-	if job.DNS != nil {
-		server = strings.TrimSpace(job.DNS.Server)
 	}
 	if server != "" {
 		return dnsProbeViaServer(ctx, job, host, recordType, server, allowPrivate)

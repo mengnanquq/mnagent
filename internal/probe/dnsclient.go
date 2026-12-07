@@ -22,9 +22,29 @@ const (
 	// dnsUDPMaxMessage 是 UDP 应答的读取上限（EDNS0 未协商时通常不超过 512 字节，
 	// 部分服务器仍会直接返回更大的报文；4096 足以覆盖常见应答）。
 	dnsUDPMaxMessage = 4096
-	// dnsTCPMaxMessage 是 TCP 应答的读取上限（TCP 长度字段为 2 字节，天然不超过 64KB）。
-	dnsTCPMaxMessage = 64 << 10
+	// dnsUDPMaxIgnoredPackets 是 UDP 上最多忽略多少个「与查询不匹配」的报文。
+	// 伪造包可能先于真实应答到达，如果见到第一个错包就失败，攻击者只要抢先发包
+	// 就能让真实应答被丢弃；因此错包要忽略并继续等待，只用一个较小上限防止被
+	// 持续错包拖住（超时时间本身也是硬约束）。
+	dnsUDPMaxIgnoredPackets = 8
 )
+
+// dnsOpCodeQuery 是标准查询的 OpCode 值（dnsmessage 未导出该常量）。
+const dnsOpCodeQuery dnsmessage.OpCode = 0
+
+// errDNSResponseMismatch 标识「收到的报文不是本次查询的应答」。
+// UDP 收包循环据此决定忽略该报文并继续等待，而不是立刻失败。
+var errDNSResponseMismatch = errors.New("DNS 应答与查询不匹配")
+
+// dnsQueryIdentity 是一次查询的身份：报文 ID + 问题段。
+//
+// UDP 源地址可以被伪造，仅凭「报文能解析成 DNS 应答」就采信，等于把伪造应答
+// 当成解析结果（缓存投毒），或让伪造包挤掉真实应答（拒绝服务）。因此所有应答
+// 在解析答案前都必须校验 ID、QR、OpCode 与问题段。
+type dnsQueryIdentity struct {
+	id       uint16
+	question dnsmessage.Question
+}
 
 // DNSRecord 是一条结构化的 DNS 记录（保留 type/name/value 三要素，MX 额外带优先级）。
 type DNSRecord struct {
@@ -157,11 +177,12 @@ func dnsQuery(ctx context.Context, dialAddr, host, recordType string, forceTCP b
 	if err != nil {
 		return nil, fmt.Errorf("构造 DNS 查询失败：%w", err)
 	}
+	want := dnsQueryIdentity{id: query.Header.ID, question: query.Questions[0]}
 
 	if !forceTCP {
-		resp, truncated, udpErr := dnsExchangeUDP(ctx, dialAddr, packed, timeout)
+		resp, truncated, udpErr := dnsExchangeUDP(ctx, dialAddr, packed, want, timeout)
 		if udpErr == nil && !truncated {
-			return parseDNSAnswers(resp, qtype)
+			return parseDNSAnswers(resp, qtype, want)
 		}
 		if udpErr != nil {
 			// UDP 失败不再重试 TCP：常见原因是服务器不可达或被防火墙丢弃，
@@ -174,14 +195,14 @@ func dnsQuery(ctx context.Context, dialAddr, host, recordType string, forceTCP b
 	if err != nil {
 		return nil, err
 	}
-	return parseDNSAnswers(resp, qtype)
+	return parseDNSAnswers(resp, qtype, want)
 }
 
 // parseDNSAnswers 解析应答，并为 ANY 查询被拒绝补一条可操作提示：
 // 按 RFC 8482，服务器可以用 NOTIMP / 最小化应答拒绝 ANY，
 // 8.8.8.8 与 223.5.5.5 都是这样，只回「服务器不支持该查询」用户无法判断该怎么办。
-func parseDNSAnswers(resp []byte, qtype dnsmessage.Type) ([]DNSRecord, error) {
-	records, err := parseDNSResponse(resp)
+func parseDNSAnswers(resp []byte, qtype dnsmessage.Type, want dnsQueryIdentity) ([]DNSRecord, error) {
+	records, err := parseDNSResponse(resp, want)
 	if err != nil && qtype == dnsmessage.TypeALL {
 		msg := err.Error()
 		if strings.Contains(msg, "NOTIMP") || strings.Contains(msg, "REFUSED") {
@@ -192,7 +213,11 @@ func parseDNSAnswers(resp []byte, qtype dnsmessage.Type) ([]DNSRecord, error) {
 }
 
 // dnsExchangeUDP 发送一次 UDP 查询，返回应答与是否被截断。
-func dnsExchangeUDP(ctx context.Context, dialAddr string, query []byte, timeout time.Duration) ([]byte, bool, error) {
+//
+// 每个收到的报文都先用 want 校验身份（ID / QR / OpCode / 问题段），再判断 TC 标志：
+// 不匹配的报文直接忽略并继续等待，直到收到真实应答或超时。这样伪造包既不能被
+// 当成结果，也不能靠抢先到达把真实应答挤掉。
+func dnsExchangeUDP(ctx context.Context, dialAddr string, query []byte, want dnsQueryIdentity, timeout time.Duration) ([]byte, bool, error) {
 	var dialer net.Dialer
 	deadline := time.Now().Add(timeout)
 	dctx, cancel := context.WithDeadline(ctx, deadline)
@@ -207,16 +232,33 @@ func dnsExchangeUDP(ctx context.Context, dialAddr string, query []byte, timeout 
 		return nil, false, fmt.Errorf("发送 DNS 查询失败：%s", shortDialError(err))
 	}
 	buf := make([]byte, dnsUDPMaxMessage)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, false, fmt.Errorf("等待 DNS 应答失败：%s", echoErrorText(err))
+	ignored := 0
+	var lastMismatch error
+	for {
+		n, readErr := conn.Read(buf)
+		if readErr != nil {
+			if lastMismatch != nil {
+				return nil, false, fmt.Errorf("等待 DNS 应答失败：%s（已忽略 %d 个与查询不匹配的报文，最近一个：%v）",
+					echoErrorText(readErr), ignored, lastMismatch)
+			}
+			return nil, false, fmt.Errorf("等待 DNS 应答失败：%s", echoErrorText(readErr))
+		}
+		var p dnsmessage.Parser
+		hdr, err := p.Start(buf[:n])
+		if err == nil {
+			err = checkDNSResponse(&p, hdr, want)
+		}
+		if err == nil {
+			return buf[:n], hdr.Truncated, nil
+		}
+		// 可能是伪造包或串话报文：忽略后继续等待真实应答。
+		lastMismatch = err
+		ignored++
+		if ignored > dnsUDPMaxIgnoredPackets {
+			return nil, false, fmt.Errorf("DNS 应答校验失败：连续忽略 %d 个不匹配的报文（最近一个：%v）",
+				dnsUDPMaxIgnoredPackets, err)
+		}
 	}
-	var p dnsmessage.Parser
-	hdr, err := p.Start(buf[:n])
-	if err != nil {
-		return nil, false, fmt.Errorf("DNS 应答解析失败：%w", err)
-	}
-	return buf[:n], hdr.Truncated, nil
 }
 
 // dnsExchangeTCP 发送一次 TCP 查询（报文前有 2 字节长度前缀）。
@@ -245,9 +287,7 @@ func dnsExchangeTCP(ctx context.Context, dialAddr string, query []byte, timeout 
 	if size == 0 {
 		return nil, errors.New("DNS 应答为空（TCP）")
 	}
-	if size > dnsTCPMaxMessage {
-		size = dnsTCPMaxMessage
-	}
+	// 长度前缀是 2 字节，size 天然不超过 65535（64KB），无需再夹取上限。
 	buf := make([]byte, size)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("读取 DNS 应答失败（TCP）：%s", echoErrorText(err))
@@ -255,19 +295,51 @@ func dnsExchangeTCP(ctx context.Context, dialAddr string, query []byte, timeout 
 	return buf, nil
 }
 
-// parseDNSResponse 解析应答中的 answer 段为结构化记录。
+// checkDNSResponse 校验应答确实是本次查询的应答，并消费问题段。
+//
+// 校验项：ID 一致、QR=1（是应答而非查询）、OpCode=QUERY、问题段恰好一条且
+// Name（大小写不敏感）/Type/Class 与查询一致。调用方随后才能读 RCode 与答案。
+func checkDNSResponse(p *dnsmessage.Parser, hdr dnsmessage.Header, want dnsQueryIdentity) error {
+	if hdr.ID != want.id {
+		return fmt.Errorf("%w：ID 不符（期望 %d，收到 %d）", errDNSResponseMismatch, want.id, hdr.ID)
+	}
+	if !hdr.Response {
+		return fmt.Errorf("%w：缺少 QR 标志（不是应答报文）", errDNSResponseMismatch)
+	}
+	if hdr.OpCode != dnsOpCodeQuery {
+		return fmt.Errorf("%w：OpCode = %v，期望标准查询", errDNSResponseMismatch, hdr.OpCode)
+	}
+	questions, err := p.AllQuestions()
+	if err != nil {
+		return fmt.Errorf("%w：问题段解析失败：%v", errDNSResponseMismatch, err)
+	}
+	if len(questions) != 1 {
+		return fmt.Errorf("%w：问题段数量 = %d，期望 1", errDNSResponseMismatch, len(questions))
+	}
+	got := questions[0]
+	if got.Type != want.question.Type || got.Class != want.question.Class ||
+		!strings.EqualFold(got.Name.String(), want.question.Name.String()) {
+		return fmt.Errorf("%w：问题段不符（期望 %s/%v/%v，收到 %s/%v/%v）", errDNSResponseMismatch,
+			want.question.Name.String(), want.question.Type, want.question.Class,
+			got.Name.String(), got.Type, got.Class)
+	}
+	return nil
+}
+
+// parseDNSResponse 校验应答身份后，把 answer 段解析为结构化记录。
 // 记录值统一使用与系统解析器路径一致的文本形式（域名去掉末尾的点）。
-func parseDNSResponse(resp []byte) ([]DNSRecord, error) {
+func parseDNSResponse(resp []byte, want dnsQueryIdentity) ([]DNSRecord, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(resp)
 	if err != nil {
 		return nil, fmt.Errorf("DNS 应答解析失败：%w", err)
 	}
+	// 身份校验必须在读 RCode / 答案之前：伪造包也可能带一个漂亮的 NOERROR。
+	if err := checkDNSResponse(&p, hdr, want); err != nil {
+		return nil, err
+	}
 	if hdr.RCode != dnsmessage.RCodeSuccess {
 		return nil, fmt.Errorf("DNS 服务器返回错误：%s", dnsRCodeText(hdr.RCode))
-	}
-	if err := p.SkipAllQuestions(); err != nil {
-		return nil, fmt.Errorf("DNS 应答解析失败：%w", err)
 	}
 	var records []DNSRecord
 	for {

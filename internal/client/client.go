@@ -46,11 +46,10 @@ type Client struct {
 	baseURL string
 	host    string
 	version string
-	// features 是本探针上报给服务端的能力列表（来自 probe.Capabilities），
-	// 构造时固定，不进动态配置：能力集随二进制版本变化。
-	features []string
-	tokens   *config.TokenSource
-	http     *http.Client
+	// 能力列表不在这里冗余保存：ws.go 的 meta 与 X-Agent-Features 头统一取
+	// probe.Capabilities()，单一事实来源，避免两处各自维护导致不一致。
+	tokens *config.TokenSource
+	http   *http.Client
 	// results 使用独立客户端：/results 可能上传 16MB，慢速网络下不能沿用长轮询的短超时。
 	resultsHTTP        *http.Client
 	resultTimeout      time.Duration // 单次上传超时
@@ -121,7 +120,6 @@ func New(cfg *config.Config) *Client {
 	return &Client{
 		baseURL:      cfg.BotURL,
 		version:      Version,
-		features:     probe.Capabilities(),
 		tokens:       cfg.Tokens,
 		wsAckTimeout: 10 * time.Second,
 		http: &http.Client{
@@ -333,8 +331,9 @@ func (c *Client) Heartbeat(ctx context.Context) error {
 }
 
 // featuresHeader 返回 X-Agent-Features 头的值（逗号分隔的能力列表）。
+// 拼接逻辑统一由 probe.CapabilitiesHeader 提供，避免两处手写出现顺序/分隔符不一致。
 func (c *Client) featuresHeader() string {
-	return strings.Join(c.features, ",")
+	return probe.CapabilitiesHeader()
 }
 
 // do 发送一次带鉴权头的请求（长轮询等短请求共用默认客户端）。

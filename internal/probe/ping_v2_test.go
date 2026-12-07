@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 
 	"github.com/mengnanquq/mnagent/internal/model"
 )
@@ -24,6 +25,9 @@ type fakePingConn struct {
 	closed    bool
 	sentSeqs  []int
 	deadlines []time.Time
+	// afterReply 在成功返回一条回包后调用，用于在确定时点取消 context
+	// （避免用 sleep/goroutine 制造竞态）。
+	afterReply func()
 }
 
 type fakePingRead struct {
@@ -43,6 +47,9 @@ func (f *fakePingConn) ReadFrom(buf []byte) (int, int, bool, error) {
 		return 0, 0, false, r.err
 	}
 	n := copy(buf, r.data)
+	if f.afterReply != nil {
+		f.afterReply()
+	}
 	return n, r.ttl, r.ttlAvailable, nil
 }
 
@@ -61,13 +68,23 @@ func (f *fakePingConn) Close() error {
 	return nil
 }
 
-// echoReply 构造一个匹配 cookie 与序号的 echo reply 报文。
+// echoReply 构造一个匹配 cookie 与序号的 IPv4 echo reply 报文。
 // 原始套接字路径会校验 ID 是否为当前进程（同机存在其它 ping 进程时用于区分），
 // 因此这里必须带上真实的进程 ID。
 func echoReply(t *testing.T, seq int, payload []byte) []byte {
 	t.Helper()
+	return echoReplyProto(t, false, seq, payload)
+}
+
+// echoReplyProto 构造 IPv4/IPv6 的 echo reply 报文。
+func echoReplyProto(t *testing.T, isV6 bool, seq int, payload []byte) []byte {
+	t.Helper()
+	var typ icmp.Type = ipv4.ICMPTypeEchoReply
+	if isV6 {
+		typ = ipv6.ICMPTypeEchoReply
+	}
 	data, err := (&icmp.Message{
-		Type: ipv4.ICMPTypeEchoReply,
+		Type: typ,
 		Body: &icmp.Echo{ID: os.Getpid() & 0xffff, Seq: seq, Data: payload},
 	}).Marshal(nil)
 	if err != nil {
@@ -163,6 +180,70 @@ func TestRunPingLoopIgnoresForeignReplies(t *testing.T) {
 
 	if len(report.Packets) != 1 || !report.Packets[0].OK {
 		t.Fatalf("应忽略其它 cookie 的回包: %+v", report.Packets)
+	}
+}
+
+// TestRunPingLoopIgnoresWrongSeq 覆盖序号过滤：别的序号的回包不能记本次成功。
+func TestRunPingLoopIgnoresWrongSeq(t *testing.T) {
+	payload := []byte("cookie12-rest-of-payload-padding")
+	conn := &fakePingConn{reads: []fakePingRead{
+		{data: echoReply(t, 7, payload), ttl: 64, ttlAvailable: true},
+		{data: echoReply(t, 0, payload), ttl: 64, ttlAvailable: true},
+	}}
+	report := runPingLoop(context.Background(), LatencyReport{Kind: KindPing, Target: "example.com"},
+		conn, net.ParseIP("1.1.1.1"), false, false, payload, 1, 500*time.Millisecond)
+
+	if len(report.Packets) != 1 || !report.Packets[0].OK {
+		t.Fatalf("应忽略序号不匹配的回包: %+v", report.Packets)
+	}
+	if report.Recv != 1 || report.Sent != 1 {
+		t.Fatalf("统计异常: %+v", report)
+	}
+}
+
+// TestRunPingLoopIPv6Target 覆盖 IPv6 目标：按 ICMPv6 解析回包，不把
+// ICMPv4 报文当成 IPv6 回包。
+func TestRunPingLoopIPv6Target(t *testing.T) {
+	payload := []byte("cookie12-rest-of-payload-padding")
+	ip := net.ParseIP("2001:4860:4860::8888")
+	conn := &fakePingConn{reads: []fakePingRead{
+		// 先给一个 IPv4 回包（类型 0）：在 IPv6 路径上必须被忽略。
+		{data: echoReply(t, 0, payload), ttl: 64, ttlAvailable: true},
+		{data: echoReplyProto(t, true, 0, payload)},
+	}}
+	report := runPingLoop(context.Background(), LatencyReport{Kind: KindPing, Target: "2001:4860:4860::8888"},
+		conn, ip, true, false, payload, 1, 500*time.Millisecond)
+
+	if len(report.Packets) != 1 || !report.Packets[0].OK {
+		t.Fatalf("IPv6 回包未被接受: %+v", report.Packets)
+	}
+	if report.Recv != 1 || report.Loss != 0 {
+		t.Fatalf("IPv6 统计异常: %+v", report)
+	}
+}
+
+// TestRunPingLoopCancelKeepsCountsConsistent 覆盖 context 取消：未尝试的包不能
+// 被算成丢包，Sent 必须与实际明细条数一致。
+func TestRunPingLoopCancelKeepsCountsConsistent(t *testing.T) {
+	payload := []byte("cookie12-rest-of-payload-padding")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := &fakePingConn{
+		reads:      []fakePingRead{{data: echoReply(t, 0, payload), ttl: 64, ttlAvailable: true}},
+		afterReply: cancel,
+	}
+	report := runPingLoop(ctx, LatencyReport{Kind: KindPing, Target: "example.com"},
+		conn, net.ParseIP("1.1.1.1"), false, false, payload, 5, 500*time.Millisecond)
+
+	if report.Sent != 1 || len(report.Attempts) != 1 || len(report.Packets) != 1 {
+		t.Fatalf("取消后统计应与实发一致: sent=%d attempts=%d packets=%d",
+			report.Sent, len(report.Attempts), len(report.Packets))
+	}
+	if report.Recv != 1 || report.Loss != 0 {
+		t.Fatalf("取消不应被算成丢包: %+v", report)
+	}
+	if len(conn.sentSeqs) != 1 {
+		t.Fatalf("取消后不应继续发包: %+v", conn.sentSeqs)
 	}
 }
 
@@ -284,23 +365,38 @@ func TestPingProbeTTLOrDegraded(t *testing.T) {
 	}
 }
 
-// TestNewPingConnMarksTTLAvailability 验证 TTL 能力判定与套接字类型一致：
-// 非特权 ping socket 下即使内核允许 IP_RECVTTL，也会读不到控制消息，
-// 这里只确保构造过程不返回错误、Close 正常。
-func TestNewPingConnMarksTTLAvailability(t *testing.T) {
+// TestNewPingConnTTLControlMessage 验证 newPingConn 的控制消息配置与套接字类型一致：
+// IPv4 必须复用 IPv4PacketConn（Linux 非特权 udp4 ping socket 也能通过 IP_RECVTTL
+// 拿到 TTL）；IPv6 当前不启用 hop limit。不支持时允许降级为 ttl_available=false。
+func TestNewPingConnTTLControlMessage(t *testing.T) {
 	conn, _, err := ListenICMP(false)
 	if err != nil {
 		t.Skipf("本机无法创建 ICMP 套接字，跳过：%v", err)
 	}
+	defer conn.Close()
+
+	// IPv6 分支当前不启用控制消息：wrapped 必须为 nil（不能误用 IPv4 包装）。
+	if v6 := newPingConn(conn, true); v6.wrapped != nil {
+		t.Fatal("IPv6 未实现 hop limit，wrapped 应为 nil")
+	}
+
 	wrapped := newPingConn(conn, false)
+	p4 := conn.IPv4PacketConn()
+	if wrapped.wrapped == nil {
+		t.Skipf("本机不支持在该 ICMP 套接字上启用 IP_RECVTTL，降级为 ttl_available=false")
+	}
+	if p4 == nil || wrapped.wrapped != p4 {
+		t.Fatal("IPv4 TTL 控制消息应复用 IPv4PacketConn")
+	}
+
 	// 没有回包时必须靠 deadline 结束读取：不设 deadline 会永久阻塞。
+	// 超时返回时也不能声称 TTL 可用。
 	if err := wrapped.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatalf("设置读超时失败: %v", err)
 	}
 	if n, ttl, available, err := wrapped.ReadFrom(make([]byte, 64)); err == nil {
 		t.Fatalf("无回包时不应读到数据: n=%d ttl=%d available=%v", n, ttl, available)
-	}
-	if err := wrapped.Close(); err != nil {
-		t.Fatalf("关闭套接字失败: %v", err)
+	} else if available || ttl != 0 {
+		t.Fatalf("读取失败时不应报告 TTL: ttl=%d available=%v", ttl, available)
 	}
 }

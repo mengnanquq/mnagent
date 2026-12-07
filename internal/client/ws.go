@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/mengnanquq/mnagent/internal/model"
+	"github.com/mengnanquq/mnagent/internal/probe"
 )
 
 // WebSocket 长连接传输：任务推送、进度、结果、取消走同一条连接，机器人据连接状态实时判定在线。
@@ -350,7 +351,7 @@ func (c *Client) wsRejectLoop(ctx context.Context) {
 // sendWSMeta 在长连接建立后上报探针版本与能力列表（服务端据此做能力协商）。
 // 写失败不重试：说明连接已不可用，由读循环报错触发重连，重连后会重新上报。
 func (c *Client) sendWSMeta(ctx context.Context) {
-	if err := c.wsSend(ctx, wsMessage{Type: "meta", Version: c.version, Capabilities: c.features}); err != nil && ctx.Err() == nil {
+	if err := c.wsSend(ctx, wsMessage{Type: "meta", Version: c.version, Capabilities: probe.Capabilities()}); err != nil && ctx.Err() == nil {
 		slog.Debug("上报探针能力失败", "error", err)
 	}
 }

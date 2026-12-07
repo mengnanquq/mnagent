@@ -30,6 +30,19 @@ type fakeDNS struct {
 // startFakeDNS 启动假 DNS 服务器，test 结束时自动关闭。
 func startFakeDNS(t *testing.T, handle func(query []byte) (udpResp, tcpResp []byte)) *fakeDNS {
 	t.Helper()
+	return startFakeDNSMulti(t, func(query []byte) ([][]byte, []byte) {
+		udpResp, tcpResp := handle(query)
+		if len(udpResp) == 0 {
+			return nil, tcpResp
+		}
+		return [][]byte{udpResp}, tcpResp
+	})
+}
+
+// startFakeDNSMulti 与 startFakeDNS 相同，但一次查询可以依次返回多个 UDP 应答，
+// 用于模拟「伪造包先于真实应答到达」。
+func startFakeDNSMulti(t *testing.T, handle func(query []byte) (udpResps [][]byte, tcpResp []byte)) *fakeDNS {
+	t.Helper()
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("监听 UDP 失败: %v", err)
@@ -55,11 +68,13 @@ func startFakeDNS(t *testing.T, handle func(query []byte) (udpResp, tcpResp []by
 			}
 			srv.udpHits.Add(1)
 			srv.recordQuery(buf[:n])
-			udpResp, _ := handle(append([]byte(nil), buf[:n]...))
-			if len(udpResp) == 0 {
-				continue
+			udpResps, _ := handle(append([]byte(nil), buf[:n]...))
+			for _, resp := range udpResps {
+				if len(resp) == 0 {
+					continue
+				}
+				_, _ = udpConn.WriteTo(resp, src)
 			}
-			_, _ = udpConn.WriteTo(udpResp, src)
 		}
 	}()
 	go func() {
@@ -109,8 +124,22 @@ func (s *fakeDNS) recordQuery(query []byte) {
 	s.lastType.Store(q.Type)
 }
 
-// buildDNSResponse 按查询报文构造应答：保留 ID 与问题段，附加给定答案。
+// buildDNSResponse 按查询报文构造应答：回显 ID 与问题段，并附加给定答案。
+//
+// 问题段必须原样回显：客户端在解析答案前会断言 ID/QR/OpCode 与问题段一致，
+// 不回显问题段的应答会被当成伪造包丢掉。
 func buildDNSResponse(t *testing.T, query []byte, truncated bool, rcode dnsmessage.RCode, answers []dnsmessage.Resource) []byte {
+	t.Helper()
+	return buildDNSResponseMut(t, query, func(msg *dnsmessage.Message) {
+		msg.Header.Truncated = truncated
+		msg.Header.RCode = rcode
+		msg.Answers = answers
+	})
+}
+
+// buildDNSResponseMut 构造一个正常应答（ID/问题段回显、QR=1、OpCode=QUERY），
+// 再交给 mutate 改写——用于构造 ID 不符、问题段不符、QR=0、伪造 TC=1 等异常报文。
+func buildDNSResponseMut(t *testing.T, query []byte, mutate func(*dnsmessage.Message)) []byte {
 	t.Helper()
 	var p dnsmessage.Parser
 	hdr, err := p.Start(query)
@@ -125,13 +154,14 @@ func buildDNSResponse(t *testing.T, query []byte, truncated bool, rcode dnsmessa
 		Header: dnsmessage.Header{
 			ID:                 hdr.ID,
 			Response:           true,
+			OpCode:             hdr.OpCode,
 			Authoritative:      true,
 			RecursionAvailable: true,
-			Truncated:          truncated,
-			RCode:              rcode,
 		},
 		Questions: []dnsmessage.Question{q},
-		Answers:   answers,
+	}
+	if mutate != nil {
+		mutate(&resp)
 	}
 	out, err := resp.Pack()
 	if err != nil {
@@ -395,11 +425,16 @@ func TestCheckDNSRecordsPublic(t *testing.T) {
 
 // TestDNSProbeLegacyPathUnchanged 守护旧路径：不带 dns 参数时完全走系统解析器，
 // 回传 JSON 里不出现 v2 字段（逐字节不变）。
+// 目标用回环 IP 字面量，不依赖本机是否配置了 localhost / 外部 DNS，避免环境差异导致失败。
 func TestDNSProbeLegacyPathUnchanged(t *testing.T) {
-	report, err := DNSProbe(context.Background(), model.Job{Kind: KindDNS, Target: "localhost", Query: "A"}, true)
+	report, err := DNSProbe(context.Background(), model.Job{Kind: KindDNS, Target: "127.0.0.1", Query: "A"}, true)
 	if err != nil {
 		t.Fatalf("旧路径查询失败: %v", err)
 	}
+	if len(report.Records) != 1 || report.Records[0] != "127.0.0.1" {
+		t.Fatalf("旧路径应直接返回 IP 字面量: %+v", report.Records)
+	}
+	// 旧路径不应产生 v2 字段（server / records_structured / ttl / priority）。
 	if report.Server != "" || report.RecordsStructured != nil {
 		t.Fatalf("旧路径不应产生 v2 字段: %+v", report)
 	}
@@ -411,6 +446,169 @@ func TestDNSProbeLegacyPathUnchanged(t *testing.T) {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("旧路径 JSON 不应包含 %q: %s", forbidden, raw)
 		}
+	}
+}
+
+// TestDNSProbeRejectsMismatchedResponse 覆盖应答身份校验的负向用例：
+// ID 不符 / 问题段不符 / QR=0 的报文一律不能当成解析结果。
+func TestDNSProbeRejectsMismatchedResponse(t *testing.T) {
+	otherQuestion := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("other.example.com."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}
+	cases := []struct {
+		name    string
+		mutate  func(*dnsmessage.Message)
+		wantErr string
+	}{
+		{
+			name: "ID 不符",
+			mutate: func(msg *dnsmessage.Message) {
+				msg.Header.ID++
+			},
+			wantErr: "ID 不符",
+		},
+		{
+			name: "问题段不符",
+			mutate: func(msg *dnsmessage.Message) {
+				msg.Questions = []dnsmessage.Question{otherQuestion}
+			},
+			wantErr: "问题段不符",
+		},
+		{
+			name: "缺少 QR 标志",
+			mutate: func(msg *dnsmessage.Message) {
+				msg.Header.Response = false
+			},
+			wantErr: "缺少 QR 标志",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+				resp := buildDNSResponseMut(t, query, func(msg *dnsmessage.Message) {
+					tc.mutate(msg)
+					msg.Answers = []dnsmessage.Resource{aAnswer(t, "example.com.", "93.184.216.34", 60)}
+				})
+				return resp, resp
+			})
+
+			report, err := DNSProbe(context.Background(), model.Job{
+				Kind: KindDNS, Target: "example.com", TimeoutMS: 5000,
+				DNS: &model.DNSOptions{RecordType: "A", Server: srv.addr, TimeoutMS: 150},
+			}, true)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("不匹配的应答应被拒绝并说明原因，实际: %v", err)
+			}
+			if len(report.RecordsStructured) != 0 || len(report.Records) != 0 {
+				t.Fatalf("不应返回任何记录: %+v", report)
+			}
+			// 身份不符的 UDP 报文不能被当成 TC=1 应答去重试 TCP。
+			if srv.tcpHits.Load() != 0 {
+				t.Fatalf("不匹配的报文不应触发 TCP 重试，TCP=%d", srv.tcpHits.Load())
+			}
+		})
+	}
+}
+
+// TestDNSProbeIgnoresSpoofedTruncatedPacket 覆盖伪造 TC=1 抢先到达：
+// ID 不符的错包必须被忽略（既不能当结果，也不能触发 TCP 重试），
+// 随后到达的真实应答仍被接受。
+func TestDNSProbeIgnoresSpoofedTruncatedPacket(t *testing.T) {
+	srv := startFakeDNSMulti(t, func(query []byte) ([][]byte, []byte) {
+		spoofed := buildDNSResponseMut(t, query, func(msg *dnsmessage.Message) {
+			msg.Header.ID++
+			msg.Header.Truncated = true
+		})
+		real := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+			aAnswer(t, "example.com.", "93.184.216.34", 300),
+		})
+		return [][]byte{spoofed, real}, real
+	})
+
+	report, err := DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "example.com", TimeoutMS: 5000,
+		DNS: &model.DNSOptions{RecordType: "A", Server: srv.addr, TimeoutMS: 500},
+	}, true)
+	if err != nil {
+		t.Fatalf("错包后的真实应答应被接受: %v", err)
+	}
+	if len(report.RecordsStructured) != 1 || report.RecordsStructured[0].Value != "93.184.216.34" {
+		t.Fatalf("真实应答未生效: %+v", report.RecordsStructured)
+	}
+	if srv.tcpHits.Load() != 0 {
+		t.Fatalf("伪造的 TC=1 不应触发 TCP 重试，TCP=%d", srv.tcpHits.Load())
+	}
+}
+
+// TestDNSProbeIgnoresMismatchedPacketThenAcceptsReply 覆盖「问题段不符的错包先到」：
+// 错包被忽略，同一端口随后返回的正确应答仍被接受。
+func TestDNSProbeIgnoresMismatchedPacketThenAcceptsReply(t *testing.T) {
+	srv := startFakeDNSMulti(t, func(query []byte) ([][]byte, []byte) {
+		spoofed := buildDNSResponseMut(t, query, func(msg *dnsmessage.Message) {
+			msg.Questions = []dnsmessage.Question{{
+				Name: dnsmessage.MustNewName("evil.example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+			}}
+			msg.Answers = []dnsmessage.Resource{aAnswer(t, "evil.example.com.", "6.6.6.6", 60)}
+		})
+		real := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+			aAnswer(t, "example.com.", "93.184.216.34", 300),
+		})
+		return [][]byte{spoofed, real}, real
+	})
+
+	report, err := DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "example.com", TimeoutMS: 5000,
+		DNS: &model.DNSOptions{RecordType: "A", Server: srv.addr, TimeoutMS: 500},
+	}, true)
+	if err != nil {
+		t.Fatalf("错包后的真实应答应被接受: %v", err)
+	}
+	if len(report.RecordsStructured) != 1 || report.RecordsStructured[0].Value != "93.184.216.34" {
+		t.Fatalf("应只采信与查询匹配的应答: %+v", report.RecordsStructured)
+	}
+}
+
+// TestDNSProbeLegacyRecordTypeRequiresServer 守护旧路径：dns.server 为空时，
+// 即使带了 dns.record_type 也只能按 job.Query 走系统解析器（不看 v2 字段）；
+// 指定了服务器时 dns.record_type 才生效。
+func TestDNSProbeLegacyRecordTypeRequiresServer(t *testing.T) {
+	// 用回环 IP 做目标，查询不依赖外部 DNS（allowPrivate 放行）。
+	report, err := DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "127.0.0.1", Query: "", TimeoutMS: 2000,
+		DNS: &model.DNSOptions{RecordType: "MX", Server: ""},
+	}, true)
+	if err != nil {
+		t.Fatalf("旧路径查询失败: %v", err)
+	}
+	if report.Type != "ALL" {
+		t.Fatalf("server 为空时应忽略 dns.record_type 并默认 ALL，实际 %q", report.Type)
+	}
+	if report.Server != "" || report.RecordsStructured != nil {
+		t.Fatalf("旧路径不应产生 v2 字段: %+v", report)
+	}
+
+	// 同样只给 dns.record_type，但指定了服务器：应使用 MX。
+	srv := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+		resp := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsName(t, "example.com."), Type: dnsmessage.TypeMX, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.MXResource{Pref: 5, MX: dnsName(t, "mail.example.com.")},
+		}})
+		return resp, resp
+	})
+	report, err = DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "example.com", Query: "", TimeoutMS: 5000,
+		DNS: &model.DNSOptions{RecordType: "MX", Server: srv.addr},
+	}, true)
+	if err != nil {
+		t.Fatalf("直连查询失败: %v", err)
+	}
+	if report.Type != "MX" {
+		t.Fatalf("指定服务器时 dns.record_type 应生效，实际 %q", report.Type)
+	}
+	if got, _ := srv.lastType.Load().(dnsmessage.Type); got != dnsmessage.TypeMX {
+		t.Fatalf("查询类型 = %v，期望 MX", got)
 	}
 }
 
