@@ -35,7 +35,7 @@ type Job struct {
 	TimeoutMS int64  `json:"timeout_ms"`
 
 	DNS      *DNSOptions  `json:"dns,omitempty"`      // dns 探针 v2 参数（未设置或 server 为空时走旧解析路径）
-	HTTP     *HTTPOptions `json:"http,omitempty"`     // http 探针 v2 参数（本次仅定义，尚未实现）
+	HTTP     *HTTPOptions `json:"http,omitempty"`     // http 探针 v2 参数（为 nil 时走旧路径）
 	MTR      *MTROptions  `json:"mtr,omitempty"`      // mtr 探针参数（本次仅定义，尚未实现）
 	Features []string     `json:"features,omitempty"` // 服务端要求的特性名，仅供日志与兼容判定，agent 可忽略
 }
@@ -49,19 +49,21 @@ type DNSOptions struct {
 	TimeoutMS  int64  `json:"timeout_ms,omitempty"`  // 单次查询超时，缺省沿用任务超时
 }
 
-// HTTPOptions 是 http 探针 v2 参数。本次只定义结构体与 JSON 契约，
-// 探针侧实现（B1）完成前不得在 capabilities 里上报 probe.http.v2。
+// HTTPOptions 是 http 探针 v2 参数。任务带该结构体（非 nil）时探针走 v2 路径，
+// 为 nil 时严格沿用旧的 HTTPProbe（结果 JSON 逐字节不变）。
 type HTTPOptions struct {
-	Method         string            `json:"method,omitempty"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	Cookie         string            `json:"cookie,omitempty"`
-	DNSServer      string            `json:"dns_server,omitempty"`
-	Insecure       bool              `json:"insecure,omitempty"`
-	FollowRedirect bool              `json:"follow_redirect,omitempty"`
-	MaxRedirects   int               `json:"max_redirects,omitempty"`
-	DownloadBytes  int               `json:"download_bytes,omitempty"`
-	IncludeHeaders bool              `json:"include_headers,omitempty"`
-	ExpectStatus   []int             `json:"expect_status,omitempty"`
+	Method    string            `json:"method,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Cookie    string            `json:"cookie,omitempty"`
+	DNSServer string            `json:"dns_server,omitempty"`
+	Insecure  bool              `json:"insecure,omitempty"`
+	// FollowRedirect 默认跟随重定向；用指针区分「没下发」与「显式下发 false」。
+	// 显式 false 时探针不跟随跳转，结果里的 status 保留 3xx 且 redirects=0。
+	FollowRedirect *bool `json:"follow_redirect,omitempty"`
+	MaxRedirects   int   `json:"max_redirects,omitempty"`
+	DownloadBytes  int64 `json:"download_bytes,omitempty"`
+	IncludeHeaders bool  `json:"include_headers,omitempty"`
+	ExpectStatus   []int `json:"expect_status,omitempty"`
 }
 
 // MTROptions 是 mtr 探针参数。与 HTTPOptions 一样，本次只定义契约，
