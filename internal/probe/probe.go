@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -57,6 +58,9 @@ type LatencyAttempt struct {
 }
 
 // LatencyReport 是 ping / tcping 的结构化结果。
+//
+// StddevMs 与 Packets 是 ping v2 的增量字段（tcping 只填 StddevMs，Packets 为空时
+// omitempty 不产生该键），老字段保持原样不删。
 type LatencyReport struct {
 	Kind     string           `json:"kind"`
 	Target   string           `json:"target"`
@@ -68,7 +72,26 @@ type LatencyReport struct {
 	AvgMs    float64          `json:"avg_ms"`
 	MaxMs    float64          `json:"max_ms"`
 	JitterMs float64          `json:"jitter_ms"`
+	StddevMs float64          `json:"stddev_ms"`
 	Attempts []LatencyAttempt `json:"attempts"`
+	// Packets 是 ping 的逐包明细（seq/rtt/ttl）。只有 ping 填充，tcping 不产生该键。
+	Packets []PingPacket `json:"packets,omitempty"`
+}
+
+// PingPacket 是 ping 单个回包的明细。
+//
+// TTLAvailable 表示本次回包能否拿到 TTL：只有原始套接字（CAP_NET_RAW）路径、
+// 或内核允许在 ping socket 上开启 IP_RECVTTL 时才有值；拿不到时为 false 且 ttl 省略，
+// 不视作失败（非特权模式是合法降级）。
+// 注意：Linux 上非特权的 udp4 ping socket 同样支持 IP_RECVTTL，即不一定要 CAP_NET_RAW
+// 才能拿到 TTL——能否开启控制消息由 newPingConn 探测后决定，不按套接字类型硬编码。
+type PingPacket struct {
+	Seq          int     `json:"seq"`
+	RTTMs        float64 `json:"rtt_ms"`
+	TTL          int     `json:"ttl,omitempty"`
+	TTLAvailable bool    `json:"ttl_available"`
+	OK           bool    `json:"ok"`
+	Error        string  `json:"error,omitempty"`
 }
 
 // HTTPReport 是 HTTP 拨测的结构化结果（各阶段耗时便于定位瓶颈）。
@@ -93,11 +116,17 @@ type HTTPReport struct {
 }
 
 // DNSReport 是 DNS 查询的结构化结果。
+//
+// Records 是历史文本行（老服务端渲染用），保持原样不删；Server 与
+// RecordsStructured 是 v2 增量：指定服务器直连查询时才有值，走系统解析器的
+// 旧路径不产生这两个字段，保证旧任务回传逐字节不变。
 type DNSReport struct {
-	Host      string   `json:"host"`
-	Type      string   `json:"type"`
-	Records   []string `json:"records"`
-	ElapsedMs float64  `json:"elapsed_ms"`
+	Host              string      `json:"host"`
+	Type              string      `json:"type"`
+	Records           []string    `json:"records"`
+	ElapsedMs         float64     `json:"elapsed_ms"`
+	Server            string      `json:"server,omitempty"`
+	RecordsStructured []DNSRecord `json:"records_structured,omitempty"`
 }
 
 // Outcome 是探针执行的统一产物：结构化结果 + 简短文本（供日志/兜底展示）。
@@ -262,8 +291,9 @@ func summarizeProbe(report any) string {
 
 // ---------- ping ----------
 
-// pingProbe 发送 ICMP echo 并统计延迟。优先使用非特权 ICMP（SOCK_DGRAM），
-// 不可用时回退到需要 CAP_NET_RAW 的原始套接字。
+// PingProbe 发送 ICMP echo 并统计延迟。优先使用非特权 ICMP（SOCK_DGRAM），
+// 不可用时回退到需要 CAP_NET_RAW 的原始套接字。除 min/avg/max/jitter 外，
+// 还输出标准差与逐包明细（seq/rtt/ttl）；TTL 只在能拿到控制消息时给出。
 func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyReport, error) {
 	count := normalizeCount(job.Count)
 	target := strings.TrimSpace(job.Target)
@@ -285,10 +315,11 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 		return report, fmt.Errorf("生成 ping 随机载荷失败：%w", err)
 	}
 
-	conn, udpSocket, listenErr := ListenICMP(ipv6)
+	rawConn, udpSocket, listenErr := ListenICMP(ipv6)
 	if listenErr != nil {
 		return report, fmt.Errorf("无法创建 ICMP 套接字：%w", listenErr)
 	}
+	conn := newPingConn(rawConn, ipv6)
 	defer conn.Close()
 
 	stopWatch := make(chan struct{})
@@ -301,23 +332,94 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 	}()
 	defer close(stopWatch)
 
+	return runPingLoop(ctx, report, conn, ip, ipv6, udpSocket, payload, count, timeout), nil
+}
+
+// pingConn 是 ping 循环依赖的最小连接接口。
+// 抽成接口是为了能用假连接覆盖「原始套接字能拿到 TTL / 非特权 socket 拿不到」两条分支：
+// 非特权 ICMP（udp4 ping socket）的内核实现不保证回传 TTL，此时按 ttl_available=false
+// 降级，而不是让整次探测失败。
+type pingConn interface {
+	ReadFrom(buf []byte) (n int, ttl int, ttlAvailable bool, err error)
+	writeEcho(ip net.IP, isV6, udpSocket bool, seq int, payload []byte) error
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+// icmpPingConn 是 pingConn 的真实实现：IPv4 上额外开启 TTL 控制消息。
+type icmpPingConn struct {
+	conn    *icmp.PacketConn
+	wrapped *ipv4.PacketConn // 成功启用 IP_RECVTTL 时非 nil
+}
+
+// newPingConn 包装 ICMP 套接字；无法开启控制消息时静默降级为无 TTL（不报错）。
+// 是否启用与套接字是原始套接字还是非特权 ping socket 无关：Linux 的 udp4 ping socket
+// 也能通过 IP_RECVTTL 拿到回包 TTL，所以这里直接尝试开启 ipv4.FlagTTL，失败才降级。
+func newPingConn(conn *icmp.PacketConn, isV6 bool) *icmpPingConn {
+	c := &icmpPingConn{conn: conn}
+	if isV6 {
+		// IPv6 的 hop limit 需要 ipv6.PacketConn + FlagHopLimit，暂不启用：
+		// 该平台下 packets[].ttl_available 恒为 false（前端按不可用展示）。
+		return c
+	}
+	if p4 := conn.IPv4PacketConn(); p4 != nil {
+		if err := p4.SetControlMessage(ipv4.FlagTTL, true); err == nil {
+			c.wrapped = p4
+		}
+	}
+	return c
+}
+
+// ReadFrom 读取一个 ICMP 报文，并尽力取出回包 TTL。
+func (c *icmpPingConn) ReadFrom(buf []byte) (int, int, bool, error) {
+	if c.wrapped != nil {
+		n, cm, _, err := c.wrapped.ReadFrom(buf)
+		if err == nil && cm != nil && cm.TTL > 0 {
+			return n, cm.TTL, true, nil
+		}
+		return n, 0, false, err
+	}
+	n, _, err := c.conn.ReadFrom(buf)
+	return n, 0, false, err
+}
+
+func (c *icmpPingConn) writeEcho(ip net.IP, isV6, udpSocket bool, seq int, payload []byte) error {
+	return writeEcho(c.conn, ip, isV6, udpSocket, seq, payload)
+}
+
+func (c *icmpPingConn) SetReadDeadline(t time.Time) error {
+	if c.wrapped != nil {
+		return c.wrapped.SetReadDeadline(t)
+	}
+	return c.conn.SetReadDeadline(t)
+}
+
+func (c *icmpPingConn) Close() error { return c.conn.Close() }
+
+// runPingLoop 逐包发送 echo 并收集延迟/丢包/TTL 明细。
+// 取消或提前退出时 Sent 与明细保持一致，避免把未尝试的次数算成丢包。
+func runPingLoop(ctx context.Context, report LatencyReport, conn pingConn, ip net.IP, ipv6, udpSocket bool, payload []byte, count int, timeout time.Duration) LatencyReport {
 	buf := make([]byte, 1500)
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			break
 		}
 		start := time.Now()
-		if err := writeEcho(conn, ip, ipv6, udpSocket, i, payload); err != nil {
-			report.Attempts = append(report.Attempts, LatencyAttempt{Index: i + 1, Error: err.Error()})
+		packet := PingPacket{Seq: i + 1}
+		attempt := LatencyAttempt{Index: i + 1}
+		if err := conn.writeEcho(ip, ipv6, udpSocket, i, payload); err != nil {
+			attempt.Error = err.Error()
+			packet.Error = attempt.Error
+			report.Attempts = append(report.Attempts, attempt)
+			report.Packets = append(report.Packets, packet)
 			continue
 		}
-		deadline := start.Add(timeout)
-		_ = conn.SetReadDeadline(deadline)
-		attempt := LatencyAttempt{Index: i + 1}
+		_ = conn.SetReadDeadline(start.Add(timeout))
 		for {
-			n, _, readErr := conn.ReadFrom(buf)
+			n, ttl, ttlAvailable, readErr := conn.ReadFrom(buf)
 			if readErr != nil {
 				attempt.Error = echoErrorText(readErr)
+				packet.Error = attempt.Error
 				break
 			}
 			if !parseEchoReply(buf[:n], ipv6, udpSocket, i, payload) {
@@ -325,18 +427,21 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 			}
 			attempt.OK = true
 			attempt.RTTms = sinceMs(start)
+			packet.OK = true
+			packet.RTTMs = attempt.RTTms
+			packet.TTL = ttl
+			packet.TTLAvailable = ttlAvailable
 			break
 		}
 		report.Attempts = append(report.Attempts, attempt)
+		report.Packets = append(report.Packets, packet)
 		if i < count-1 {
 			sleepCtx(ctx, time.Until(start.Add(probeInterval)))
 		}
 	}
-	// 取消或提前退出时，实际尝试次数可能少于计划次数：Sent 必须与明细一致，
-	// 否则丢包率会被算成 100%。
 	report.Sent = len(report.Attempts)
 	fillLatencyStats(&report)
-	return report, nil
+	return report
 }
 
 // resolveEchoTarget 解析目标为单个 IP，并返回展示用的解析结果。
@@ -557,6 +662,17 @@ func fillLatencyStats(report *LatencyReport) {
 		report.MinMs, report.MaxMs = minMs, maxMs
 		report.AvgMs = sum / float64(report.Recv)
 		report.JitterMs = maxMs - minMs
+		var sqSum float64
+		for _, attempt := range report.Attempts {
+			if !attempt.OK {
+				continue
+			}
+			diff := attempt.RTTms - report.AvgMs
+			sqSum += diff * diff
+		}
+		// 总体标准差（除以样本数 n），与常见拨测工具口径一致；
+		// 只有一个成功样本时为 0。
+		report.StddevMs = math.Sqrt(sqSum / float64(report.Recv))
 	}
 }
 
@@ -975,15 +1091,36 @@ func validateDNSQueryName(host string) error {
 	return nil
 }
 
-// dnsProbe 用主机自身的解析器查询记录，便于对比不同地域/线路的解析结果。
+// DNSProbe 执行一次 DNS 查询，有两种解析路径：
+//
+//   - job.DNS 未设置或 DNS.Server 为空：完全沿用旧的系统解析器路径（行为逐字节不变）。
+//   - DNS.Server 非空：直连该服务器（UDP，应答被截断时转 TCP），支持 A/AAAA/
+//     CNAME/MX/NS/TXT/PTR/ANY，并返回结构化记录与 TTL。服务器地址必须是 IP 字面量
+//     且经 IsBlockedProbeIP 校验——否则查询会被引向内网或云元数据地址（SSRF）。
+//
 // allowPrivate=false 时与其他探针保持一致的 fail-closed 策略：查询目标本身是私网/元数据
 // 地址、或 A/AAAA/ALL 结果中出现这类地址时直接拒绝，不返回任何记录。
-// （Job 目前没有单独的“DNS 服务器”字段，解析始终走主机系统解析器；若以后增加该字段，
-// 也应在此按 IsBlockedProbeIP 拒绝私网 DNS 服务器。）
 func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport, error) {
 	host := strings.TrimSpace(job.Target)
 	if host == "" {
 		return DNSReport{}, errors.New("缺少查询域名")
+	}
+	recordType := strings.ToUpper(strings.TrimSpace(job.Query))
+	server := ""
+	if job.DNS != nil {
+		server = strings.TrimSpace(job.DNS.Server)
+	}
+	if recordType == "" && server != "" {
+		// 记录类型也可以只走 v2 字段；但这只在直连模式下生效：
+		// 没有 dns.server 时必须逐字节沿用旧路径（只看 job.Query），
+		// 否则老服务端下发的 dns 参数会静默改变系统解析器的查询类型。
+		recordType = strings.ToUpper(strings.TrimSpace(job.DNS.RecordType))
+	}
+	if recordType == "" {
+		recordType = "ALL"
+	}
+	if server != "" {
+		return dnsProbeViaServer(ctx, job, host, recordType, server, allowPrivate)
 	}
 	if !allowPrivate {
 		if ip := net.ParseIP(host); ip != nil && IsBlockedProbeIP(ip) {
@@ -992,10 +1129,6 @@ func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport,
 		if err := validateDNSQueryName(host); err != nil {
 			return DNSReport{}, err
 		}
-	}
-	recordType := strings.ToUpper(strings.TrimSpace(job.Query))
-	if recordType == "" {
-		recordType = "ALL"
 	}
 	report := DNSReport{Host: host, Type: recordType}
 	start := time.Now()
@@ -1077,6 +1210,84 @@ func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport,
 	}
 	report.ElapsedMs = sinceMs(start)
 	return report, nil
+}
+
+// dnsProbeViaServer 用用户指定的 DNS 服务器直连查询（v2 路径）。
+// 服务器必须是 IP 字面量并经 IsBlockedProbeIP 校验：DNS 探针不允许被用来
+// 探测内网 DNS 服务或云元数据地址。
+func dnsProbeViaServer(ctx context.Context, job model.Job, host, recordType, server string, allowPrivate bool) (DNSReport, error) {
+	dialAddr, serverIP, err := parseDNSServer(server)
+	if err != nil {
+		return DNSReport{}, err
+	}
+	if !allowPrivate && IsBlockedProbeIP(serverIP) {
+		return DNSReport{}, fmt.Errorf("安全策略拦截：禁止使用私有或云元数据地址作为 DNS 服务器 (%s)", serverIP.String())
+	}
+	if !allowPrivate {
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && IsBlockedProbeIP(ip) {
+			return DNSReport{}, fmt.Errorf("安全策略拦截：禁止查询私有或云元数据地址 (%s)", ip.String())
+		}
+		if err := validateDNSQueryName(host); err != nil {
+			return DNSReport{}, err
+		}
+	}
+	report := DNSReport{Host: host, Type: recordType, Server: dialAddr}
+	start := time.Now()
+	records, err := dnsQuery(ctx, dialAddr, host, recordType, job.DNS != nil && job.DNS.TCP, dnsTimeout(ctx, job))
+	report.ElapsedMs = sinceMs(start)
+	if err != nil {
+		return report, err
+	}
+	// 与旧路径同口径：A/AAAA 结果指向私网/元数据地址时直接拒绝，不返回任何记录。
+	if !allowPrivate {
+		if err := checkDNSRecordsPublic(records); err != nil {
+			return report, err
+		}
+	}
+	report.RecordsStructured = records
+	report.Records = dnsRecordsToLines(records)
+	return report, nil
+}
+
+// checkDNSRecordsPublic 校验解析结果不含私网/云元数据地址（与旧系统解析器路径同口径）。
+// 只在 allowPrivate=false 时调用，fail-closed：地址判不出来也拒绝。
+func checkDNSRecordsPublic(records []DNSRecord) error {
+	for _, rec := range records {
+		if rec.Type != "A" && rec.Type != "AAAA" {
+			continue
+		}
+		ip := net.ParseIP(rec.Value)
+		if IsBlockedProbeIP(ip) {
+			return fmt.Errorf("安全策略拦截：DNS 查询结果包含私有或云元数据地址 (%s)", rec.Value)
+		}
+	}
+	return nil
+}
+
+// dnsTimeout 计算单次 DNS 查询超时：v2 的 dns.timeout_ms 优先，否则沿用任务超时。
+func dnsTimeout(ctx context.Context, job model.Job) time.Duration {
+	timeout := probeTimeout(ctx, job.TimeoutMS)
+	if job.DNS != nil && job.DNS.TimeoutMS > 0 {
+		v2Timeout := time.Duration(job.DNS.TimeoutMS) * time.Millisecond
+		if v2Timeout < time.Millisecond {
+			v2Timeout = time.Millisecond
+		}
+		if v2Timeout > 15*time.Second {
+			v2Timeout = 15 * time.Second
+		}
+		if v2Timeout < timeout {
+			timeout = v2Timeout
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
+	}
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	return timeout
 }
 
 // probeTimeout 返回单次探测的超时：由任务的 timeout_ms 决定，缺省 15 秒。
