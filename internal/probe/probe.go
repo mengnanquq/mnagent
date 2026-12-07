@@ -93,11 +93,17 @@ type HTTPReport struct {
 }
 
 // DNSReport 是 DNS 查询的结构化结果。
+//
+// Records 是历史文本行（老服务端渲染用），保持原样不删；Server 与
+// RecordsStructured 是 v2 增量：指定服务器直连查询时才有值，走系统解析器的
+// 旧路径不产生这两个字段，保证旧任务回传逐字节不变。
 type DNSReport struct {
-	Host      string   `json:"host"`
-	Type      string   `json:"type"`
-	Records   []string `json:"records"`
-	ElapsedMs float64  `json:"elapsed_ms"`
+	Host              string      `json:"host"`
+	Type              string      `json:"type"`
+	Records           []string    `json:"records"`
+	ElapsedMs         float64     `json:"elapsed_ms"`
+	Server            string      `json:"server,omitempty"`
+	RecordsStructured []DNSRecord `json:"records_structured,omitempty"`
 }
 
 // Outcome 是探针执行的统一产物：结构化结果 + 简短文本（供日志/兜底展示）。
@@ -975,15 +981,34 @@ func validateDNSQueryName(host string) error {
 	return nil
 }
 
-// dnsProbe 用主机自身的解析器查询记录，便于对比不同地域/线路的解析结果。
+// DNSProbe 执行一次 DNS 查询，有两种解析路径：
+//
+//   - job.DNS 未设置或 DNS.Server 为空：完全沿用旧的系统解析器路径（行为逐字节不变）。
+//   - DNS.Server 非空：直连该服务器（UDP，应答被截断时转 TCP），支持 A/AAAA/
+//     CNAME/MX/NS/TXT/PTR/ANY，并返回结构化记录与 TTL。服务器地址必须是 IP 字面量
+//     且经 IsBlockedProbeIP 校验——否则查询会被引向内网或云元数据地址（SSRF）。
+//
 // allowPrivate=false 时与其他探针保持一致的 fail-closed 策略：查询目标本身是私网/元数据
 // 地址、或 A/AAAA/ALL 结果中出现这类地址时直接拒绝，不返回任何记录。
-// （Job 目前没有单独的“DNS 服务器”字段，解析始终走主机系统解析器；若以后增加该字段，
-// 也应在此按 IsBlockedProbeIP 拒绝私网 DNS 服务器。）
 func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport, error) {
 	host := strings.TrimSpace(job.Target)
 	if host == "" {
 		return DNSReport{}, errors.New("缺少查询域名")
+	}
+	recordType := strings.ToUpper(strings.TrimSpace(job.Query))
+	if recordType == "" && job.DNS != nil {
+		// 记录类型也可以只走 v2 字段；老服务端只用 job.Query，行为不受影响。
+		recordType = strings.ToUpper(strings.TrimSpace(job.DNS.RecordType))
+	}
+	if recordType == "" {
+		recordType = "ALL"
+	}
+	server := ""
+	if job.DNS != nil {
+		server = strings.TrimSpace(job.DNS.Server)
+	}
+	if server != "" {
+		return dnsProbeViaServer(ctx, job, host, recordType, server, allowPrivate)
 	}
 	if !allowPrivate {
 		if ip := net.ParseIP(host); ip != nil && IsBlockedProbeIP(ip) {
@@ -992,10 +1017,6 @@ func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport,
 		if err := validateDNSQueryName(host); err != nil {
 			return DNSReport{}, err
 		}
-	}
-	recordType := strings.ToUpper(strings.TrimSpace(job.Query))
-	if recordType == "" {
-		recordType = "ALL"
 	}
 	report := DNSReport{Host: host, Type: recordType}
 	start := time.Now()
@@ -1077,6 +1098,84 @@ func DNSProbe(ctx context.Context, job model.Job, allowPrivate bool) (DNSReport,
 	}
 	report.ElapsedMs = sinceMs(start)
 	return report, nil
+}
+
+// dnsProbeViaServer 用用户指定的 DNS 服务器直连查询（v2 路径）。
+// 服务器必须是 IP 字面量并经 IsBlockedProbeIP 校验：DNS 探针不允许被用来
+// 探测内网 DNS 服务或云元数据地址。
+func dnsProbeViaServer(ctx context.Context, job model.Job, host, recordType, server string, allowPrivate bool) (DNSReport, error) {
+	dialAddr, serverIP, err := parseDNSServer(server)
+	if err != nil {
+		return DNSReport{}, err
+	}
+	if !allowPrivate && IsBlockedProbeIP(serverIP) {
+		return DNSReport{}, fmt.Errorf("安全策略拦截：禁止使用私有或云元数据地址作为 DNS 服务器 (%s)", serverIP.String())
+	}
+	if !allowPrivate {
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && IsBlockedProbeIP(ip) {
+			return DNSReport{}, fmt.Errorf("安全策略拦截：禁止查询私有或云元数据地址 (%s)", ip.String())
+		}
+		if err := validateDNSQueryName(host); err != nil {
+			return DNSReport{}, err
+		}
+	}
+	report := DNSReport{Host: host, Type: recordType, Server: dialAddr}
+	start := time.Now()
+	records, err := dnsQuery(ctx, dialAddr, host, recordType, job.DNS != nil && job.DNS.TCP, dnsTimeout(ctx, job))
+	report.ElapsedMs = sinceMs(start)
+	if err != nil {
+		return report, err
+	}
+	// 与旧路径同口径：A/AAAA 结果指向私网/元数据地址时直接拒绝，不返回任何记录。
+	if !allowPrivate {
+		if err := checkDNSRecordsPublic(records); err != nil {
+			return report, err
+		}
+	}
+	report.RecordsStructured = records
+	report.Records = dnsRecordsToLines(records)
+	return report, nil
+}
+
+// checkDNSRecordsPublic 校验解析结果不含私网/云元数据地址（与旧系统解析器路径同口径）。
+// 只在 allowPrivate=false 时调用，fail-closed：地址判不出来也拒绝。
+func checkDNSRecordsPublic(records []DNSRecord) error {
+	for _, rec := range records {
+		if rec.Type != "A" && rec.Type != "AAAA" {
+			continue
+		}
+		ip := net.ParseIP(rec.Value)
+		if IsBlockedProbeIP(ip) {
+			return fmt.Errorf("安全策略拦截：DNS 查询结果包含私有或云元数据地址 (%s)", rec.Value)
+		}
+	}
+	return nil
+}
+
+// dnsTimeout 计算单次 DNS 查询超时：v2 的 dns.timeout_ms 优先，否则沿用任务超时。
+func dnsTimeout(ctx context.Context, job model.Job) time.Duration {
+	timeout := probeTimeout(ctx, job.TimeoutMS)
+	if job.DNS != nil && job.DNS.TimeoutMS > 0 {
+		v2Timeout := time.Duration(job.DNS.TimeoutMS) * time.Millisecond
+		if v2Timeout < time.Millisecond {
+			v2Timeout = time.Millisecond
+		}
+		if v2Timeout > 15*time.Second {
+			v2Timeout = 15 * time.Second
+		}
+		if v2Timeout < timeout {
+			timeout = v2Timeout
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
+	}
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	return timeout
 }
 
 // probeTimeout 返回单次探测的超时：由任务的 timeout_ms 决定，缺省 15 秒。
