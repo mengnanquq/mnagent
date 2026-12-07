@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -57,6 +58,9 @@ type LatencyAttempt struct {
 }
 
 // LatencyReport 是 ping / tcping 的结构化结果。
+//
+// StddevMs 与 Packets 是 ping v2 的增量字段（tcping 只填 StddevMs，Packets 为空时
+// omitempty 不产生该键），老字段保持原样不删。
 type LatencyReport struct {
 	Kind     string           `json:"kind"`
 	Target   string           `json:"target"`
@@ -68,7 +72,24 @@ type LatencyReport struct {
 	AvgMs    float64          `json:"avg_ms"`
 	MaxMs    float64          `json:"max_ms"`
 	JitterMs float64          `json:"jitter_ms"`
+	StddevMs float64          `json:"stddev_ms"`
 	Attempts []LatencyAttempt `json:"attempts"`
+	// Packets 是 ping 的逐包明细（seq/rtt/ttl）。只有 ping 填充，tcping 不产生该键。
+	Packets []PingPacket `json:"packets,omitempty"`
+}
+
+// PingPacket 是 ping 单个回包的明细。
+//
+// TTLAvailable 表示本次回包能否拿到 TTL：只有原始套接字（CAP_NET_RAW）路径、
+// 或内核允许在 ping socket 上开启 IP_RECVTTL 时才有值；拿不到时为 false 且 ttl 省略，
+// 不视作失败（非特权模式是合法降级）。
+type PingPacket struct {
+	Seq          int     `json:"seq"`
+	RTTMs        float64 `json:"rtt_ms"`
+	TTL          int     `json:"ttl,omitempty"`
+	TTLAvailable bool    `json:"ttl_available"`
+	OK           bool    `json:"ok"`
+	Error        string  `json:"error,omitempty"`
 }
 
 // HTTPReport 是 HTTP 拨测的结构化结果（各阶段耗时便于定位瓶颈）。
@@ -268,8 +289,9 @@ func summarizeProbe(report any) string {
 
 // ---------- ping ----------
 
-// pingProbe 发送 ICMP echo 并统计延迟。优先使用非特权 ICMP（SOCK_DGRAM），
-// 不可用时回退到需要 CAP_NET_RAW 的原始套接字。
+// PingProbe 发送 ICMP echo 并统计延迟。优先使用非特权 ICMP（SOCK_DGRAM），
+// 不可用时回退到需要 CAP_NET_RAW 的原始套接字。除 min/avg/max/jitter 外，
+// 还输出标准差与逐包明细（seq/rtt/ttl）；TTL 只在能拿到控制消息时给出。
 func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyReport, error) {
 	count := normalizeCount(job.Count)
 	target := strings.TrimSpace(job.Target)
@@ -291,10 +313,11 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 		return report, fmt.Errorf("生成 ping 随机载荷失败：%w", err)
 	}
 
-	conn, udpSocket, listenErr := ListenICMP(ipv6)
+	rawConn, udpSocket, listenErr := ListenICMP(ipv6)
 	if listenErr != nil {
 		return report, fmt.Errorf("无法创建 ICMP 套接字：%w", listenErr)
 	}
+	conn := newPingConn(rawConn, ipv6)
 	defer conn.Close()
 
 	stopWatch := make(chan struct{})
@@ -307,23 +330,92 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 	}()
 	defer close(stopWatch)
 
+	return runPingLoop(ctx, report, conn, ip, ipv6, udpSocket, payload, count, timeout), nil
+}
+
+// pingConn 是 ping 循环依赖的最小连接接口。
+// 抽成接口是为了能用假连接覆盖「原始套接字能拿到 TTL / 非特权 socket 拿不到」两条分支：
+// 非特权 ICMP（udp4 ping socket）的内核实现不保证回传 TTL，此时按 ttl_available=false
+// 降级，而不是让整次探测失败。
+type pingConn interface {
+	ReadFrom(buf []byte) (n int, ttl int, ttlAvailable bool, err error)
+	writeEcho(ip net.IP, isV6, udpSocket bool, seq int, payload []byte) error
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+// icmpPingConn 是 pingConn 的真实实现：IPv4 上额外开启 TTL 控制消息。
+type icmpPingConn struct {
+	conn    *icmp.PacketConn
+	wrapped *ipv4.PacketConn // 成功启用 IP_RECVTTL 时非 nil
+}
+
+// newPingConn 包装 ICMP 套接字；无法开启控制消息时静默降级为无 TTL（不报错）。
+func newPingConn(conn *icmp.PacketConn, isV6 bool) *icmpPingConn {
+	c := &icmpPingConn{conn: conn}
+	if isV6 {
+		// IPv6 的 hop limit 需要 ipv6.PacketConn + FlagHopLimit，暂不启用：
+		// 该平台下 packets[].ttl_available 恒为 false（前端按不可用展示）。
+		return c
+	}
+	if p4 := conn.IPv4PacketConn(); p4 != nil {
+		if err := p4.SetControlMessage(ipv4.FlagTTL, true); err == nil {
+			c.wrapped = p4
+		}
+	}
+	return c
+}
+
+// ReadFrom 读取一个 ICMP 报文，并尽力取出回包 TTL。
+func (c *icmpPingConn) ReadFrom(buf []byte) (int, int, bool, error) {
+	if c.wrapped != nil {
+		n, cm, _, err := c.wrapped.ReadFrom(buf)
+		if err == nil && cm != nil && cm.TTL > 0 {
+			return n, cm.TTL, true, nil
+		}
+		return n, 0, false, err
+	}
+	n, _, err := c.conn.ReadFrom(buf)
+	return n, 0, false, err
+}
+
+func (c *icmpPingConn) writeEcho(ip net.IP, isV6, udpSocket bool, seq int, payload []byte) error {
+	return writeEcho(c.conn, ip, isV6, udpSocket, seq, payload)
+}
+
+func (c *icmpPingConn) SetReadDeadline(t time.Time) error {
+	if c.wrapped != nil {
+		return c.wrapped.SetReadDeadline(t)
+	}
+	return c.conn.SetReadDeadline(t)
+}
+
+func (c *icmpPingConn) Close() error { return c.conn.Close() }
+
+// runPingLoop 逐包发送 echo 并收集延迟/丢包/TTL 明细。
+// 取消或提前退出时 Sent 与明细保持一致，避免把未尝试的次数算成丢包。
+func runPingLoop(ctx context.Context, report LatencyReport, conn pingConn, ip net.IP, ipv6, udpSocket bool, payload []byte, count int, timeout time.Duration) LatencyReport {
 	buf := make([]byte, 1500)
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			break
 		}
 		start := time.Now()
-		if err := writeEcho(conn, ip, ipv6, udpSocket, i, payload); err != nil {
-			report.Attempts = append(report.Attempts, LatencyAttempt{Index: i + 1, Error: err.Error()})
+		packet := PingPacket{Seq: i + 1}
+		attempt := LatencyAttempt{Index: i + 1}
+		if err := conn.writeEcho(ip, ipv6, udpSocket, i, payload); err != nil {
+			attempt.Error = err.Error()
+			packet.Error = attempt.Error
+			report.Attempts = append(report.Attempts, attempt)
+			report.Packets = append(report.Packets, packet)
 			continue
 		}
-		deadline := start.Add(timeout)
-		_ = conn.SetReadDeadline(deadline)
-		attempt := LatencyAttempt{Index: i + 1}
+		_ = conn.SetReadDeadline(start.Add(timeout))
 		for {
-			n, _, readErr := conn.ReadFrom(buf)
+			n, ttl, ttlAvailable, readErr := conn.ReadFrom(buf)
 			if readErr != nil {
 				attempt.Error = echoErrorText(readErr)
+				packet.Error = attempt.Error
 				break
 			}
 			if !parseEchoReply(buf[:n], ipv6, udpSocket, i, payload) {
@@ -331,18 +423,21 @@ func PingProbe(ctx context.Context, job model.Job, allowPrivate bool) (LatencyRe
 			}
 			attempt.OK = true
 			attempt.RTTms = sinceMs(start)
+			packet.OK = true
+			packet.RTTMs = attempt.RTTms
+			packet.TTL = ttl
+			packet.TTLAvailable = ttlAvailable
 			break
 		}
 		report.Attempts = append(report.Attempts, attempt)
+		report.Packets = append(report.Packets, packet)
 		if i < count-1 {
 			sleepCtx(ctx, time.Until(start.Add(probeInterval)))
 		}
 	}
-	// 取消或提前退出时，实际尝试次数可能少于计划次数：Sent 必须与明细一致，
-	// 否则丢包率会被算成 100%。
 	report.Sent = len(report.Attempts)
 	fillLatencyStats(&report)
-	return report, nil
+	return report
 }
 
 // resolveEchoTarget 解析目标为单个 IP，并返回展示用的解析结果。
@@ -563,6 +658,17 @@ func fillLatencyStats(report *LatencyReport) {
 		report.MinMs, report.MaxMs = minMs, maxMs
 		report.AvgMs = sum / float64(report.Recv)
 		report.JitterMs = maxMs - minMs
+		var sqSum float64
+		for _, attempt := range report.Attempts {
+			if !attempt.OK {
+				continue
+			}
+			diff := attempt.RTTms - report.AvgMs
+			sqSum += diff * diff
+		}
+		// 总体标准差（除以样本数 n），与常见拨测工具口径一致；
+		// 只有一个成功样本时为 0。
+		report.StddevMs = math.Sqrt(sqSum / float64(report.Recv))
 	}
 }
 
