@@ -18,7 +18,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | **`trace`** | 调用 `nexttrace` | 逐跳骨干网、AS 机构、物理位置与跳数延迟（原生 JSON 解析） |
 | **`ping`** | 进程内原生 ICMP | 丢包率、最小/平均/最大延迟、网络抖动（Jitter）、标准差与逐包明细（seq/rtt/TTL），非特权与 Raw Socket 双模 |
 | **`tcping`** | 进程内原生 TCP | 端口握手延迟、丢包率、抖动与标准差，支持自动拆分目标端口与 IPv6 |
-| **`http`** | 进程内原生 HTTP(S) | 状态码、TLS 协议与证书有效期、DNS/建连/TLS/TTFB 分段耗时与标头采集 |
+| **`http`** | 进程内原生 HTTP(S) | 状态码、TLS 协议与证书有效期、DNS/建连/TLS/TTFB 分段耗时与标头采集；v2：自定义 method/请求头/Cookie/DNS 服务器、跳转控制、下载字节与速率、全量响应头、阶段互斥计时 |
 | **`dns`** | 进程内原生解析 | A/AAAA/CNAME/MX/NS/TXT/PTR 解析结果与总耗时；可指定 DNS 服务器（支持 ANY、TTL 与结构化记录） |
 | **`miaospeed`** | 调用 `miaospeed` | 代理节点测速，支持 12 大流媒体/AI 解锁判定与逐节点流式进度推流 |
 
@@ -32,6 +32,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | :--- | :--- |
 | `probe.dns.v2` | 指定 DNS 服务器、ANY 查询、结构化记录（`type/name/value/ttl/priority`） |
 | `probe.ping.v2` | 逐包明细（`seq/rtt_ms/ttl`）与标准差（`stddev_ms`） |
+| `probe.http.v2` | `method`/`headers`/`cookie`/`dns_server`/`insecure`/跳转控制/`download_bytes`/全量响应头，以及阶段互斥计时（`phases_exclusive`） |
 
 `-diag` 与启动日志都会打印当前二进制上报的能力列表。
 
@@ -40,6 +41,33 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 **超时**：`dns.timeout_ms` 是单次查询的超时，会被夹取到 [1ms, 15000ms]（`15s`），且始终受任务自身超时约束——取值小于任务剩余时间时才生效，否则沿用任务超时；任务被取消时查询立即结束。
 
 **ping v2 说明**：TTL 只在能拿到 IPv4 控制消息时给出（原始套接字 / `CAP_NET_RAW`；Linux 上非特权 `udp4` ping socket 同样可通过 `IP_RECVTTL` 拿到 TTL，不强制要求 root）。拿不到时 `ttl_available=false` 且不报错，属正常降级；IPv6 目标暂不采集 TTL。
+
+**HTTP v2 说明**：`http` 参数为 `null`/缺失时严格走旧路径，结果 JSON 字段与旧版本逐字节一致；只要带 `http` 对象就走 v2 路径，参数含义如下。
+
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `method` | `GET` | 仅 `GET` / `HEAD` / `POST`（`POST` 为空 body，不下发请求体） |
+| `headers` | — | 自定义请求头，最多 32 条、名称+值合计最多 8KB；名称必须是 RFC 7230 token，值不得含换行等控制字符 |
+| `cookie` | — | 写入 `Cookie` 请求头，最多 4KB |
+| `dns_server` | 系统解析器 | 必须是 IP 字面量（如 `1.1.1.1:53`），用于解析目标主机；服务器地址与解析结果都要过 SSRF 校验 |
+| `insecure` | `false` | 跳过证书链/主机名校验（仍采集证书信息）；仅用于诊断自签站点 |
+| `follow_redirect` | `true` | 显式 `false` 时不跟随跳转：`status` 保留 3xx、`redirects=0` |
+| `max_redirects` | `5` | 最多跳转次数，夹取到 10 |
+| `download_bytes` | 1MB | 下载上限，夹取到 10MB；读够即停并标 `download.truncated=true` |
+| `include_headers` | `false` | 输出全量响应头（`headers[{name,value}]`，`set-cookie` 只保留存在性、值脱敏为 `***`） |
+| `expect_status` | — | 期望状态码列表；给出时结果带 `status_match` 布尔 |
+
+**请求头限制**：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Upgrade`、`Expect` 不允许覆盖（逐跳头与由传输层决定语义的头），否则直接报错；`Cookie` 请用独立参数 `cookie` 设置。
+
+**阶段互斥计时**：结果里的 `phases_exclusive=true` 表示 `timings` 各段首尾相接、互不重叠，`dns + connect + tls + ttfb + redirect + download == total`（±2ms）。各段口径：`dns` 请求开始→首跳解析结束（目标本身是 IP 字面量时为 0），`connect` 解析结束→TCP 建连完成，`tls` 建连完成→握手完成（明文为 0），`ttfb` 建连/握手完成→首个响应字节，`redirect` 首跳首个字节→最终响应首个字节（含所有跳转的解析/建连/握手，无跳转时为 0），`download` 最终响应首个字节→读取结束。
+
+旧路径里 httptrace 与自定义 Dialer 两处都记录 DNS 的隐患在 v2 中已消除：解析耗时只由 Dialer 记录（可走指定的 DNS 服务器），建连耗时也只由 Dialer 对真实目标拨号记录——httptrace 的 `ConnectStart/ConnectDone` 挂在同一个 ctx 上，会被 DNS 查询自身的 UDP 拨号触发，混用会把建连算成 0。
+
+**下载与压缩**：v2 关闭 HTTP 自动 gzip 解压（也不自动发送 `Accept-Encoding`），`download.bytes`/`bps` 反映线上传输字节；需要解压内容时由服务端自行处理。带 `Content-Encoding` 的响应不生成 `body_snippet`（避免乱码），其余情况取正文前 8KB 折叠为 120 字摘要。
+
+**SSRF**：首跳与每一跳跳转目标都要过拦截——URL 里的字面 IP 在发请求前校验，域名在自定义 Dialer 解析后按 IP 校验（因此跳转到解析到私网/云元数据地址的域名同样会被拦）；不允许跳转到非 `http(s)` 协议。禁用环境代理（`HTTP_PROXY`/`HTTPS_PROXY` 不生效）。
+
+**v2 结果字段**（snake_case，新字段只在 v2 路径出现）：`kind`、`url`、`final_url`、`method`、`status`、`status_text`、`status_match`、`server_ip`、`protocol`、`tls`、`tls_version`、`cert_issuer`、`cert_expiry`、`cert_days_remaining`、`phases_exclusive`、`timings{dns,connect,tls,ttfb,redirect,download,total}`、`download{bytes,ms,bps,truncated}`、`redirects`、`headers[{name,value}]`、`body_snippet`；旧路径仍为 `url/status/status_text/remote_ip/tls/cert_expiry/redirects/dns_ms/connect_ms/tls_ms/ttfb_ms/total_ms/body_snippet/proto/tls_version/cert_issuer/headers`。
 
 ---
 
