@@ -16,11 +16,28 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | 类型 (`kind`) | 执行方式 | 核心输出指标 |
 | :--- | :--- | :--- |
 | **`trace`** | 调用 `nexttrace` | 逐跳骨干网、AS 机构、物理位置与跳数延迟（原生 JSON 解析） |
-| **`ping`** | 进程内原生 ICMP | 丢包率、最小/平均/最大延迟、网络抖动（Jitter），非特权与 Raw Socket 双模 |
-| **`tcping`** | 进程内原生 TCP | 端口握手延迟、丢包率与抖动，支持自动拆分目标端口与 IPv6 |
+| **`ping`** | 进程内原生 ICMP | 丢包率、最小/平均/最大延迟、网络抖动（Jitter）、标准差与逐包明细（seq/rtt/TTL），非特权与 Raw Socket 双模 |
+| **`tcping`** | 进程内原生 TCP | 端口握手延迟、丢包率、抖动与标准差，支持自动拆分目标端口与 IPv6 |
 | **`http`** | 进程内原生 HTTP(S) | 状态码、TLS 协议与证书有效期、DNS/建连/TLS/TTFB 分段耗时与标头采集 |
-| **`dns`** | 进程内原生解析 | A/AAAA/CNAME/MX/NS/TXT/PTR 解析结果与总耗时 |
+| **`dns`** | 进程内原生解析 | A/AAAA/CNAME/MX/NS/TXT/PTR 解析结果与总耗时；可指定 DNS 服务器（支持 ANY、TTL 与结构化记录） |
 | **`miaospeed`** | 调用 `miaospeed` | 代理节点测速，支持 12 大流媒体/AI 解锁判定与逐节点流式进度推流 |
+
+---
+
+### 🧩 探针能力与 v2 参数
+
+新版本 Agent 通过 WebSocket `meta` 消息的 `capabilities` 字段（HTTP 轮询路径为请求头 `X-Agent-Features`）上报自身支持的特性，服务端据此决定能否下发 v2 参数。**老服务端不认识这些字段，只会忽略，不影响现有功能**；反之老探针不认识 v2 参数会静默按默认值执行，所以服务端必须先看能力再下发。
+
+| 特性 | 含义 |
+| :--- | :--- |
+| `probe.dns.v2` | 指定 DNS 服务器、ANY 查询、结构化记录（`type/name/value/ttl/priority`） |
+| `probe.ping.v2` | 逐包明细（`seq/rtt_ms/ttl`）与标准差（`stddev_ms`） |
+
+`-diag` 与启动日志都会打印当前二进制上报的能力列表。
+
+**DNS v2 说明**：任务带 `dns.server` 时才走直连模式，为空则完全沿用系统解析器（行为与旧版本一致）。服务器必须是 IP 字面量（如 `8.8.8.8`、`8.8.8.8:53`、`[2001:4860:4860::8888]:53`，域名形式会被拒绝，避免绕过 SSRF 校验）；私有/回环/云元数据地址一律拦截（`-allow-private-probes` 可放行）。默认走 UDP，应答被截断时自动改用 TCP；部分公共 DNS（如 8.8.8.8、223.5.5.5）按 RFC 8482 拒绝 `ANY` 查询，此时应改用具体记录类型。
+
+**ping v2 说明**：TTL 只在能拿到 IPv4 控制消息时给出（原始套接字 / `CAP_NET_RAW`，或内核允许在 ping socket 上开启 `IP_RECVTTL`）。拿不到时 `ttl_available=false` 且不报错，属正常降级；IPv6 目标暂不采集 TTL。
 
 ---
 
