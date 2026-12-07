@@ -414,6 +414,61 @@ func TestDNSProbeLegacyPathUnchanged(t *testing.T) {
 	}
 }
 
+// TestDNSProbeDirectNullMX 覆盖 RFC 7505 的 null MX（目标为根域名 "."）：
+// 根域名必须原样保留，不能被去点后变成空串。
+func TestDNSProbeDirectNullMX(t *testing.T) {
+	srv := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+		resp := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsName(t, "example.com."), Type: dnsmessage.TypeMX, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.MXResource{Pref: 0, MX: dnsName(t, ".")},
+		}})
+		return resp, resp
+	})
+	report, err := DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "example.com", TimeoutMS: 5000,
+		DNS: &model.DNSOptions{RecordType: "MX", Server: srv.addr},
+	}, true)
+	if err != nil {
+		t.Fatalf("MX 查询失败: %v", err)
+	}
+	if len(report.RecordsStructured) != 1 || report.RecordsStructured[0].Value != "." {
+		t.Fatalf("null MX 目标应保留为 \".\": %+v", report.RecordsStructured)
+	}
+	if len(report.Records) != 1 || report.Records[0] != ".（优先级 0）" {
+		t.Fatalf("null MX 旧文本行异常: %+v", report.Records)
+	}
+}
+
+// TestDNSProbeAnyRefusedByServer 覆盖服务器按 RFC 8482 拒绝 ANY 时的可读错误与提示。
+func TestDNSProbeAnyRefusedByServer(t *testing.T) {
+	srv := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+		resp := buildDNSResponse(t, query, false, dnsmessage.RCodeNotImplemented, nil)
+		return resp, resp
+	})
+	_, err := DNSProbe(context.Background(), model.Job{
+		Kind: KindDNS, Target: "example.com", Query: "ANY", TimeoutMS: 5000,
+		DNS: &model.DNSOptions{Server: srv.addr},
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), "NOTIMP") || !strings.Contains(err.Error(), "RFC 8482") {
+		t.Fatalf("ANY 被拒绝时应给出可操作提示，实际: %v", err)
+	}
+}
+
+// TestTrimDNSName 覆盖末尾点的处理（根域名必须保留）。
+func TestTrimDNSName(t *testing.T) {
+	cases := map[string]string{
+		"example.com.": "example.com",
+		".":            ".",
+		"a.b.":         "a.b",
+		"nodot":        "nodot",
+	}
+	for in, want := range cases {
+		if got := trimDNSName(in); got != want {
+			t.Fatalf("trimDNSName(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
 // TestParseDNSServer 覆盖服务器地址解析的各种写法。
 func TestParseDNSServer(t *testing.T) {
 	cases := []struct {

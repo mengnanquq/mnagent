@@ -161,7 +161,7 @@ func dnsQuery(ctx context.Context, dialAddr, host, recordType string, forceTCP b
 	if !forceTCP {
 		resp, truncated, udpErr := dnsExchangeUDP(ctx, dialAddr, packed, timeout)
 		if udpErr == nil && !truncated {
-			return parseDNSResponse(resp)
+			return parseDNSAnswers(resp, qtype)
 		}
 		if udpErr != nil {
 			// UDP 失败不再重试 TCP：常见原因是服务器不可达或被防火墙丢弃，
@@ -174,7 +174,21 @@ func dnsQuery(ctx context.Context, dialAddr, host, recordType string, forceTCP b
 	if err != nil {
 		return nil, err
 	}
-	return parseDNSResponse(resp)
+	return parseDNSAnswers(resp, qtype)
+}
+
+// parseDNSAnswers 解析应答，并为 ANY 查询被拒绝补一条可操作提示：
+// 按 RFC 8482，服务器可以用 NOTIMP / 最小化应答拒绝 ANY，
+// 8.8.8.8 与 223.5.5.5 都是这样，只回「服务器不支持该查询」用户无法判断该怎么办。
+func parseDNSAnswers(resp []byte, qtype dnsmessage.Type) ([]DNSRecord, error) {
+	records, err := parseDNSResponse(resp)
+	if err != nil && qtype == dnsmessage.TypeALL {
+		msg := err.Error()
+		if strings.Contains(msg, "NOTIMP") || strings.Contains(msg, "REFUSED") {
+			return records, fmt.Errorf("%w；部分 DNS 服务器按 RFC 8482 拒绝 ANY 查询，可改用具体记录类型", err)
+		}
+	}
+	return records, err
 }
 
 // dnsExchangeUDP 发送一次 UDP 查询，返回应答与是否被截断。
@@ -337,8 +351,13 @@ func parseDNSResponse(resp []byte) ([]DNSRecord, error) {
 }
 
 // trimDNSName 去掉 dnsmessage 生成的末尾点，与系统解析器路径的文本形式保持一致。
+// 根域名 "."（如 RFC 7505 的 null MX）必须原样保留：去掉点会变成空串，
+// 既看不出含义，MX 文本行也会退化成「（优先级 0）」这种无法解读的内容。
 func trimDNSName(name string) string {
-	return strings.TrimSuffix(name, ".")
+	if len(name) > 1 && strings.HasSuffix(name, ".") {
+		return name[:len(name)-1]
+	}
+	return name
 }
 
 // dnsRCodeText 把 RCode 转为可读原因（现场排障只需要最常见的几种）。
