@@ -250,6 +250,11 @@ func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, e
 		report, err := TCPingProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
 	case KindHTTP:
+		// 带 http v2 参数的任务走新路径；参数为 nil 时严格沿用旧路径（结果逐字节不变）。
+		if job.HTTP != nil {
+			report, err := HTTPProbeV2(ctx, job, allowPrivate)
+			return marshalProbe(report, err)
+		}
 		report, err := HTTPProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
 	case KindDNS:
@@ -282,6 +287,8 @@ func summarizeProbe(report any) string {
 			r.Kind, r.Target, r.Recv, r.Sent, r.AvgMs, r.Loss)
 	case HTTPReport:
 		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms", r.URL, r.Status, r.TotalMs)
+	case HTTPReportV2:
+		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms，下载 %d 字节", r.URL, r.Status, r.Timings.Total, r.Download.Bytes)
 	case DNSReport:
 		return fmt.Sprintf("dns %s %s：%d 条记录", r.Host, r.Type, len(r.Records))
 	default:
@@ -808,8 +815,14 @@ func (t *httpPhaseTimings) snapshot() (dnsMs, connMs, tlsMs, ttfbMs float64, rem
 	return t.dnsMs, t.connMs, t.tlsMs, t.ttfbMs, t.remoteAddr
 }
 
-// httpProbe 发起一次 HTTP(S) 请求并分阶段计时。
+// HTTPProbe 发起一次 HTTP(S) 请求并分阶段计时（v1 路径，结果 JSON 保持不变）。
+//
+// 任务带 http v2 参数时必须由 RunProbe 路由到 HTTPProbeV2：这里直接报错而不是
+// 静默忽略参数，避免出现「参数被丢弃、结果看起来成功」的语义错误。
 func HTTPProbe(ctx context.Context, job model.Job, allowPrivate bool) (HTTPReport, error) {
+	if job.HTTP != nil {
+		return HTTPReport{}, errors.New("http 任务带 v2 参数，应走 HTTPProbeV2")
+	}
 	parsed, err := parseHTTPProbeURL(job.Target)
 	if err != nil {
 		return HTTPReport{}, err
