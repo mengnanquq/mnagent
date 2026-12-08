@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -46,6 +49,16 @@ const (
 // maxBinaryBytes 限制单次更新下载的二进制体积（128MB）。
 // 变量而非常量，便于测试缩短；生产环境保持 128MB。
 var maxBinaryBytes int64 = 128 << 20
+
+// 下载重试参数：大文件在弱网下常被超时/连接重置打断，自动重新下载而不是直接失败。
+// 最多尝试 downloadMaxAttempts 次（含首次），每次失败后短退避；
+// downloadVerifyRounds 是“续传后 SHA-256 校验不一致”时允许的总轮数（含从头重下一次）。
+// 全部为变量，便于测试缩短退避与检查次数。
+var (
+	downloadMaxAttempts  = 3
+	downloadRetryBackoff = 500 * time.Millisecond
+	downloadVerifyRounds = 2
+)
 
 // Version 是默认版本号（未指定时使用）。
 var Version = "dev"
@@ -901,12 +914,31 @@ func (u *Updater) downloadAndReplace(ctx context.Context, version string) (strin
 		_ = os.Remove(tmpPath)
 	}()
 
-	hasher := sha256.New()
-	multiWriter := io.MultiWriter(tmpFile, hasher)
-
-	if err := u.downloadTo(ctx, downloadURL, multiWriter); err != nil {
-		_ = tmpFile.Close()
-		return "", fmt.Errorf("下载新版本失败：%w", err)
+	sink := newDownloadSink(tmpFile)
+	var actualHash string
+	verified := false
+	// 续传错位（服务端返回的片段起点与本地一致但内容不同等）会让 SHA-256 校验失败；
+	// 这时不能直接放弃，先丢弃已写入内容从头完整重下一次再校验。
+	for round := 1; round <= downloadVerifyRounds; round++ {
+		if round > 1 {
+			if err := sink.reset(); err != nil {
+				_ = tmpFile.Close()
+				return "", fmt.Errorf("重置临时更新文件失败：%w", err)
+			}
+		}
+		if err := u.downloadTo(ctx, downloadURL, sink, round == 1); err != nil {
+			_ = tmpFile.Close()
+			return "", fmt.Errorf("下载新版本失败：%w", err)
+		}
+		actualHash = sink.sum()
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(actualHash)), []byte(strings.ToLower(expectedHash))) == 1 {
+			verified = true
+			break
+		}
+		if round == downloadVerifyRounds || !sink.resumed {
+			break
+		}
+		u.warn("续传后校验不一致，将从头上重新下载", "version", version, "expected", expectedHash, "actual", actualHash)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
@@ -916,8 +948,7 @@ func (u *Updater) downloadAndReplace(ctx context.Context, version string) (strin
 		return "", fmt.Errorf("关闭新版本文件失败：%w", err)
 	}
 
-	actualHash := hex.EncodeToString(hasher.Sum(nil))
-	if subtle.ConstantTimeCompare([]byte(strings.ToLower(actualHash)), []byte(strings.ToLower(expectedHash))) != 1 {
+	if !verified {
 		return "", fmt.Errorf("SHA-256 完整性校验失败：期望 %s，实际 %s (防篡改拦截)", expectedHash, actualHash)
 	}
 
@@ -973,16 +1004,188 @@ func (u *Updater) Apply(ctx context.Context, version string) error {
 	return nil
 }
 
-func (u *Updater) downloadTo(ctx context.Context, targetURL string, w io.Writer) error {
+// downloadSink 是更新下载的写入目标：临时文件 + 增量 SHA-256。
+// 重试续传要求能同时回退写入位置与 hasher，因此不能直接把 io.MultiWriter 交给下载函数。
+type downloadSink struct {
+	file   *os.File
+	hasher hash.Hash
+	offset int64
+	// total 是最近一次续传响应声明的完整文件长度（-1 表示未知），
+	// 用于发现“续传声称覆盖到文件末尾但实际字节数不足”的短读。
+	total int64
+	// resumed 记录本次下载是否续传过：校验失败时用来判断是否需要从头重下一次。
+	resumed bool
+}
+
+func newDownloadSink(file *os.File) *downloadSink {
+	return &downloadSink{file: file, hasher: sha256.New(), total: -1}
+}
+
+// Write 写入文件并同步更新哈希；只对真正写出的字节计入哈希。
+func (s *downloadSink) Write(p []byte) (int, error) {
+	n, err := s.file.Write(p)
+	if n > 0 {
+		_, _ = s.hasher.Write(p[:n])
+		s.offset += int64(n)
+	}
+	return n, err
+}
+
+// reset 丢弃已写入内容并重建 hasher，从头重新写入。
+func (s *downloadSink) reset() error {
+	if err := s.file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	s.hasher.Reset()
+	s.offset = 0
+	s.total = -1
+	s.resumed = false
+	return nil
+}
+
+// sum 返回当前已写入内容的 SHA-256 十六进制摘要。
+func (s *downloadSink) sum() string {
+	return hex.EncodeToString(s.hasher.Sum(nil))
+}
+
+// downloadStatusError 表示下载响应的非预期状态码。
+type downloadStatusError struct {
+	Code int
+}
+
+func (e *downloadStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.Code)
+}
+
+// errDownloadRangeRejected 表示服务端拒绝续传起点（416 或 Content-Range 不匹配），
+// 已写入内容已丢弃，下一次尝试会从头下载。
+var errDownloadRangeRejected = errors.New("服务端拒绝续传，已丢弃已下载内容")
+
+// errDownloadIncomplete 表示续传响应声明了完整长度但正文提前结束。
+var errDownloadIncomplete = errors.New("下载内容长度与续传声明的总长度不一致")
+
+// isRetryableDownloadError 判断下载失败是否值得重试：
+// 超时、连接被重置/中断、非预期 EOF 与 HTTP 5xx/429 属于网络抖动，重试即可；
+// 4xx（含 404）、体积越界与调用方取消重试也不会成功，直接失败。
+func isRetryableDownloadError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var status *downloadStatusError
+	if errors.As(err, &status) {
+		return status.Code >= 500 || status.Code == http.StatusTooManyRequests
+	}
+	if errors.Is(err, errDownloadRangeRejected) || errors.Is(err, errDownloadIncomplete) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		// ctx 未结束时出现的 DeadlineExceeded 来自 http.Client.Timeout（单次请求超时）。
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, target := range []error{io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.ECONNABORTED, net.ErrClosed} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// sleepDownloadRetry 在重试前等待退避时间；ctx 结束时返回 false。
+func sleepDownloadRetry(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// contentRangeStart 解析 "bytes <start>-<end>/<total>"：
+// 返回起始偏移与完整长度（单位大小写不敏感；total 缺失或为 "*" 时返回 -1）。
+func contentRangeStart(v string) (start, total int64, ok bool) {
+	v = strings.TrimSpace(v)
+	space := strings.IndexByte(v, ' ')
+	if space <= 0 || !strings.EqualFold(v[:space], "bytes") {
+		return 0, -1, false
+	}
+	v = strings.TrimSpace(v[space+1:])
+	dash := strings.IndexByte(v, '-')
+	if dash <= 0 {
+		return 0, -1, false
+	}
+	if start, err := strconv.ParseInt(strings.TrimSpace(v[:dash]), 10, 64); err == nil {
+		if slash := strings.IndexByte(v, '/'); slash > 0 {
+			if t := strings.TrimSpace(v[slash+1:]); t != "" && t != "*" {
+				if n, err := strconv.ParseInt(t, 10, 64); err == nil && n >= 0 {
+					return start, n, true
+				}
+			}
+		}
+		return start, -1, true
+	}
+	return 0, -1, false
+}
+
+// downloadTo 把 targetURL 的内容下载到 sink。
+// 单个请求失败时按 downloadMaxAttempts 重试：已写入的部分在服务端支持 Range 时续传，
+// 服务端返回 200（不支持 Range）或拒绝续传起点时丢弃已写入内容从头下载。
+// 所有尝试都受 ctx 约束：ctx 结束立即返回，不再重试。
+func (u *Updater) downloadTo(ctx context.Context, targetURL string, sink *downloadSink, allowResume bool) error {
+	cli := u.DownloadClient
+	if cli == nil {
+		cli = &http.Client{Timeout: DefaultDownloadTimeout}
+	}
+	var lastErr error
+	for attempt := 1; attempt <= downloadMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := u.downloadOnce(ctx, cli, targetURL, sink, allowResume && sink.offset > 0)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// 取消/预算耗尽：把 ctx 错误串进链上，便于调用方识别取消类型。
+			return fmt.Errorf("%w：%v", ctxErr, err)
+		}
+		if !isRetryableDownloadError(ctx, err) {
+			return err
+		}
+		if attempt == downloadMaxAttempts {
+			break
+		}
+		u.info("下载中断，准备重试", "attempt", attempt, "attempts", downloadMaxAttempts, "downloaded", sink.offset, "error", err)
+		if !sleepDownloadRetry(ctx, downloadRetryBackoff) {
+			return fmt.Errorf("%w：%v", ctx.Err(), lastErr)
+		}
+	}
+	return fmt.Errorf("重试 %d 次后仍然失败：%w", downloadMaxAttempts, lastErr)
+}
+
+// downloadOnce 发起一次下载请求并把响应正文追加写入 sink。
+// 调用方负责重试；本函数只处理单次请求的续传语义与体积校验。
+func (u *Updater) downloadOnce(ctx context.Context, cli *http.Client, targetURL string, sink *downloadSink, resume bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "mnagent-updater")
-
-	cli := u.DownloadClient
-	if cli == nil {
-		cli = &http.Client{Timeout: DefaultDownloadTimeout}
+	if resume {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", sink.offset))
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -990,19 +1193,60 @@ func (u *Updater) downloadTo(ctx context.Context, targetURL string, w io.Writer)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if !resume {
+			return fmt.Errorf("服务端返回 206 但本次并未请求续传，已中止下载")
+		}
+		start, total, ok := contentRangeStart(resp.Header.Get("Content-Range"))
+		if !ok || start != sink.offset {
+			u.warn("续传响应的起点与本地已下载位置不一致，已丢弃并从头下载",
+				"expect", sink.offset, "content_range", resp.Header.Get("Content-Range"))
+			if err := sink.reset(); err != nil {
+				return err
+			}
+			return errDownloadRangeRejected
+		}
+		sink.resumed = true
+		sink.total = total
+	case http.StatusOK:
+		// 服务端不支持/忽略了 Range：正文是完整文件，必须清空已写入内容与 hasher。
+		if sink.offset > 0 {
+			u.info("服务端未返回分段内容，已丢弃已下载部分并从头下载", "downloaded", sink.offset)
+			if err := sink.reset(); err != nil {
+				return err
+			}
+		}
+	case http.StatusRequestedRangeNotSatisfiable:
+		if !resume {
+			return &downloadStatusError{Code: resp.StatusCode}
+		}
+		u.info("服务端拒绝续传起点，已丢弃已下载部分并从头下载", "downloaded", sink.offset)
+		if err := sink.reset(); err != nil {
+			return err
+		}
+		return errDownloadRangeRejected
+	default:
+		return &downloadStatusError{Code: resp.StatusCode}
 	}
 
-	n, err := io.Copy(w, io.LimitReader(resp.Body, maxBinaryBytes+1))
-	if err != nil {
-		return err
-	}
-	if n > maxBinaryBytes {
+	// 续传时只留出剩余额度，累计体积仍受 maxBinaryBytes 限制。
+	remaining := maxBinaryBytes + 1 - sink.offset
+	if remaining <= 0 {
 		return fmt.Errorf("下载的文件超过体积上限（%d MB），已中止更新", maxBinaryBytes>>20)
 	}
-	if n < minBinaryBytes {
-		return fmt.Errorf("下载的文件过小（%d 字节），可能非有效二进制", n)
+	if _, err := io.Copy(sink, io.LimitReader(resp.Body, remaining)); err != nil {
+		return err
+	}
+	if sink.offset > maxBinaryBytes {
+		return fmt.Errorf("下载的文件超过体积上限（%d MB），已中止更新", maxBinaryBytes>>20)
+	}
+	// 续传响应声明了完整长度却读到不足：说明连接提前结束，值得再续一次。
+	if sink.total >= 0 && sink.offset != sink.total {
+		return fmt.Errorf("%w：已写入 %d/%d 字节", errDownloadIncomplete, sink.offset, sink.total)
+	}
+	if sink.offset < minBinaryBytes {
+		return fmt.Errorf("下载的文件过小（%d 字节），可能非有效二进制", sink.offset)
 	}
 	return nil
 }
@@ -1176,6 +1420,10 @@ func syncDir(dir string) error {
 
 var binaryVersionPattern = regexp.MustCompile(`v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)
 
+// binaryVerifyTimeout 是下载后二进制自检的独立上限：坏二进制或宿主机 exec 卡住时
+// 不能把调用方的整体预算（如后台续传的 10 分钟）全耗在自检上。变量便于测试。
+var binaryVerifyTimeout = 30 * time.Second
+
 // verifyDownloadedBinary 执行临时二进制的 -version，确认能运行且版本号为目标版本。
 // 可拦截架构不匹配（exec format error）、下载截断与内容错误。
 func verifyDownloadedBinary(ctx context.Context, path, version string) error {
@@ -1183,11 +1431,12 @@ func verifyDownloadedBinary(ctx context.Context, path, version string) error {
 	if !ok {
 		return fmt.Errorf("目标版本号非法：%q", version)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// 从调用方 ctx 派生：调用方已有更紧的 deadline 时以它为准，否则 30s 封顶。
+	verifyCtx, cancel := context.WithTimeout(ctx, binaryVerifyTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "-version").CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("执行 %s -version 超时", path)
+	out, err := exec.CommandContext(verifyCtx, path, "-version").CombinedOutput()
+	if verifyCtx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("执行 %s -version 超时（%s）", path, binaryVerifyTimeout)
 	}
 	if err != nil {
 		return fmt.Errorf("执行 %s -version 失败：%w（输出：%s）", path, err, truncateForLog(string(out), 200))

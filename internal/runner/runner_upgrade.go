@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -306,8 +307,11 @@ func evaluateRemoteTarget(current, target string, allowDowngrade bool) (noop boo
 const (
 	upgradeServerDefaultTimeout = 120 * time.Second
 	upgradeResultReserve        = 5 * time.Second
-	upgradeMinWorkBudget        = time.Second
 )
+
+// upgradeMinWorkBudget 是升级自身更新的最小预算（服务端下发过小的 TimeoutMS 时夹取）；
+// 变量便于测试注入更短的预算，不必等真实 1s。
+var upgradeMinWorkBudget = time.Second
 
 // upgradeDependencyPhaseTimeout 是升级任务依赖阶段的紧凑预算；其他路径（启动补齐、
 // 定期检查、运行时安装、CLI）使用 dep 包的 5 分钟宽松预算。变量便于测试缩短。
@@ -359,7 +363,135 @@ func isCancellationError(err error) bool {
 const (
 	upgradeCancelledMessage = "升级已取消；如新二进制已落盘将在下次重启生效（本次未重启服务）"
 	upgradeBusyMessage      = "节点正忙于其他更新，请稍后重试"
+	// upgradeDownloadIncompleteMessage 是下载未完成（超时/预算耗尽）时的回执文案：
+	// 任务本身以非 0 退出（服务端照旧告警），但后台会继续把新版本下载完并重启。
+	// 文案不写“下载超时”：同样的失败也可能是二进制自检或校验值获取超时。
+	upgradeDownloadIncompleteMessage = "下载未完成，已转入后台继续下载，成功后自动重启"
 )
+
+// upgradeBackgroundRetryDelays 是远程升级因下载未完成转入后台后的重试间隔；
+// 变量便于测试缩短。
+var upgradeBackgroundRetryDelays = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+// 后台续传的时限：整体与单次尝试各有限额，避免后台协程永久拖着更新锁/进程退出。
+// 变量便于测试注入。
+var (
+	upgradeBackgroundTotalTimeout = 30 * time.Minute
+	upgradeBackgroundApplyTimeout = 10 * time.Minute
+)
+
+// upgradeBackgroundWait 等待后台续传的下一次尝试；返回 false 表示 ctx 已结束。
+// 变量便于测试注入，避免测试真的等 1 分钟。
+var upgradeBackgroundWait = func(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// isDownloadTimeoutFailure 判断升级失败是否由下载超时导致
+// （远程预算耗尽、HTTP 客户端单次请求超时）。
+func isDownloadTimeoutFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// scheduleUpgradeContinuation 把因下载超时失败的远程升级转入后台继续：
+// 沿用自动更新路径（默认 5 分钟下载超时）对同一目标版本重新下载并应用，
+// 成功后走正常平滑重启。updateBusy/updateMu 保证不与自动更新或另一轮升级并发。
+// 返回 false 表示无法调度（更新器未就绪、目标非法或已有后台更新在跑）。
+func (a *Agent) scheduleUpgradeContinuation(ctx context.Context, target string) bool {
+	if a.update == nil || !updater.ValidReleaseTag(target) {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !a.updateBusy.CompareAndSwap(false, true) {
+		a.logger.Debug("已有更新任务在运行，跳过后台续传", "target", target)
+		return false
+	}
+	a.tasksWG.Add(1)
+	go func() {
+		defer a.tasksWG.Done()
+		defer a.updateBusy.Store(false)
+		// 整体时限：进程退出（父 ctx 取消）以外，还必须有上限，否则后台协程
+		// 可能因反复重试/网络挂起而一直占着更新状态。
+		ctx, cancel := context.WithTimeout(ctx, upgradeBackgroundTotalTimeout)
+		defer cancel()
+		a.continueUpgradeInBackground(ctx, target)
+	}()
+	return true
+}
+
+// 后台续传在进程退出/任务取消时的停止提示。
+const upgradeContinuationStoppedMessage = "进程退出或任务取消，后台续传已停止"
+
+// continueUpgradeInBackground 在后台按 upgradeBackgroundRetryDelays 的节奏
+// 重试“下载并应用”；进程退出、ctx 取消或整体时限到期时立即停止。
+func (a *Agent) continueUpgradeInBackground(ctx context.Context, target string) {
+	a.logger.Info("升级下载转入后台继续", "target", target,
+		"attempts", len(upgradeBackgroundRetryDelays), "total_timeout", upgradeBackgroundTotalTimeout)
+	var lastErr error
+	for attempt, delay := range upgradeBackgroundRetryDelays {
+		if !upgradeBackgroundWait(ctx, delay) || ctx.Err() != nil {
+			a.logger.Info(upgradeContinuationStoppedMessage, "target", target, "error", ctx.Err())
+			return
+		}
+		// 单次尝试再套一层时限：一次 Apply 包含下载（默认 5 分钟）、校验与自检，
+		// 不应把整体 30 分钟的额度全部耗在一次尝试上。
+		applyCtx, cancel := context.WithTimeout(ctx, upgradeBackgroundApplyTimeout)
+		err := a.applyUpgradeInBackgroundLocked(applyCtx, target)
+		cancel()
+		if err == nil {
+			a.logger.Info("后台续传已下载并安装新版本，请求主循环退出以完成重启",
+				"target", target, "attempt", attempt+1)
+			a.cancelLoop()
+			return
+		}
+		if ctx.Err() != nil {
+			a.logger.Info(upgradeContinuationStoppedMessage, "target", target, "error", err)
+			return
+		}
+		lastErr = err
+		a.logger.Warn("后台续传下载失败", "target", target, "attempt", attempt+1, "error", err)
+	}
+	a.logger.Warn("后台续传升级最终失败", "target", target,
+		"attempts", len(upgradeBackgroundRetryDelays), "error", lastErr)
+}
+
+// applyUpgradeInBackgroundLocked 拿到 updateMu 后执行一次后台续传应用：
+// 用 defer 解锁，避免 Apply 内部 panic 时把更新锁永久占住。
+func (a *Agent) applyUpgradeInBackgroundLocked(ctx context.Context, target string) error {
+	if !a.acquireUpdateMu(ctx) {
+		return fmt.Errorf("进程退出或任务取消，后台续传未执行：%w", ctx.Err())
+	}
+	defer a.updateMu.Unlock()
+	return a.applyUpgradeInBackground(ctx, target)
+}
+
+// applyUpgradeInBackground 执行一次后台续传的“下载 → 替换 → 重启”，
+// 与自动更新路径一致：更新期间暂停轮询，重启由 updater.RestartFunc 触发。
+func (a *Agent) applyUpgradeInBackground(ctx context.Context, target string) error {
+	if a.client != nil {
+		a.client.SetPaused(true)
+		defer a.client.SetPaused(false)
+	}
+	return a.update.Apply(ctx, target)
+}
 
 // handleUpgradeJob 处理来自机器人的远程更新指令。
 func (a *Agent) handleUpgradeJob(ctx context.Context, job model.Job) {
@@ -522,8 +654,19 @@ func (a *Agent) handleUpgradeJob(ctx context.Context, job model.Job) {
 			// 真实失败（校验不一致、替换失败等）即使同时收到取消也保留原始原因。
 			a.logger.Info("升级已取消，未重启服务", "job", job.ID, "error", taskCtx.Err())
 			a.sendUpgradeResult(job, -1, upgradeCancelledMessage+depSummary, taskCtx.Err().Error())
-		case errors.Is(workCtx.Err(), context.DeadlineExceeded):
+		case errors.Is(workCtx.Err(), context.DeadlineExceeded) || isDownloadTimeoutFailure(applyErr):
 			errMsg := fmt.Sprintf("升级任务超过预算（%s）未完成：%v", budget, applyErr)
+			// 大文件在弱网下常撞到预算或客户端超时：不就此结束，转入后台
+			// 按自动更新路径（5 分钟下载超时）对同一目标版本继续下载，成功后自动重启。
+			// 回执仍以非 0 退出，避免服务端把未完成的升级误判为成功。
+			if taskCtx.Err() == nil && a.scheduleUpgradeContinuation(ctx, newVer) {
+				a.logger.Warn(errMsg, "job", job.ID, "target", newVer, "background_retry", true)
+				// errText 保持简短：具体原因在 output 与日志里，避免服务端把一长串
+				// 下载/校验/自检细节当成升级失败原因统计。
+				a.sendUpgradeResult(job, -1, upgradeDownloadIncompleteMessage+depSummary,
+					"background download continuation scheduled")
+				return
+			}
 			a.logger.Warn(errMsg, "job", job.ID)
 			a.sendUpgradeResult(job, -1, errMsg+depSummary, applyErr.Error())
 		default:
