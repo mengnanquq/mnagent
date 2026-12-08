@@ -50,14 +50,22 @@ type Runner struct {
 	// 避免超时任务因为派生的孙进程而把 agent 卡死。
 	waitDelay          time.Duration
 	allowPrivateProbes bool
-	logger             Logger // 可选：记录实际执行的 argv，便于与主机上手跑结果对照。
-	onProgress         func(model.Progress)
+	// mtrFallback 允许 MTR 在原始套接字不可用时降级到非特权 ICMP（只有本地 CLI 会开）。
+	// 服务端任务必须严格：probe.mtr.v1 只在原始套接字可用时上报，静默降级会产出
+	// 「中间跳全丢包」的假逐跳结果。
+	mtrFallback bool
+	logger      Logger // 可选：记录实际执行的 argv，便于与主机上手跑结果对照。
+	onProgress  func(model.Progress)
 
 	nexttraceMu        sync.Mutex
 	installedNexttrace string
 	// depManagerFactory 可选：测试注入依赖管理器，避免访问真实 GitHub。
 	depManagerFactory func(ghProxy string) *dep.DependencyManager
 }
+
+// SetMTRFallback 开启 MTR 的非特权降级（仅本地 CLI 诊断路径使用）。
+// 服务端任务路径不得调用：能力上报已把 probe.mtr.v1 定义为「原始套接字可用」。
+func (r *Runner) SetMTRFallback(enabled bool) { r.mtrFallback = enabled }
 
 // setProgressReporter 注入实时进度回调。
 func (r *Runner) SetProgressReporter(fn func(model.Progress)) {
@@ -142,7 +150,11 @@ func buildMiaospeedResult(output string, data json.RawMessage, errText string, e
 func (r *Runner) runProbeJob(ctx context.Context, job model.Job, kind string) runResult {
 	runCtx, cancel := context.WithTimeout(ctx, job.Timeout())
 	defer cancel()
-	outcome, err := probe.RunProbe(runCtx, job, r.allowPrivateProbes)
+	run := probe.RunProbe
+	if r.mtrFallback {
+		run = probe.RunProbeLocal
+	}
+	outcome, err := run(runCtx, job, r.allowPrivateProbes)
 	result := runResult{Output: outcome.Output, Data: outcome.Data}
 	if err != nil {
 		result.ErrText = err.Error()

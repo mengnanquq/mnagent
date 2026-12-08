@@ -555,6 +555,27 @@ func TestMTRPlatformSupport(t *testing.T) {
 	}
 }
 
+// TestMTRSupportedRequiresRawSocket 锁定「probe.mtr.v1 只在原始 ICMP 套接字可用时上报」。
+//
+// 非特权 ping socket 能发 echo、也能收到目标的 Echo Reply，但收不到 Time Exceeded
+// （中间跳恒为丢包），拿它当能力依据会让无 CAP_NET_RAW 的探针被服务端选中，
+// 却只产出「只有目标跳」的假逐跳结果。降级状态只影响 -diag 与本地 CLI。
+func TestMTRSupportedRequiresRawSocket(t *testing.T) {
+	rawUsable := mtrRawSocketUsable()
+	if got := MTRSupported(); got != rawUsable {
+		t.Fatalf("MTRSupported() = %v，但原始 ICMP 套接字可用 = %v", got, rawUsable)
+	}
+	if got := supportsFeature(FeatureMTRv1); got != rawUsable {
+		t.Fatalf("probe.mtr.v1 上报 = %v，但原始 ICMP 套接字可用 = %v", got, rawUsable)
+	}
+	if rawUsable && MTRFallbackAvailable() {
+		t.Fatal("原始套接字可用时不应处于「仅目标跳可见」的降级状态")
+	}
+	if !rawUsable && MTRFallbackAvailable() && supportsFeature(FeatureMTRv1) {
+		t.Fatal("只能降级运行时不得上报 probe.mtr.v1")
+	}
+}
+
 // TestMTRCapabilityMatchesSupport 守护「能力上报与实际可用一致」。
 func TestMTRCapabilityMatchesSupport(t *testing.T) {
 	has := supportsFeature(FeatureMTRv1)
@@ -583,17 +604,65 @@ func TestMTRCapabilityMatchesSupport(t *testing.T) {
 
 // ---------- 真实套接字 ----------
 
-// TestMTRProbeLoopback 用真实套接字跑一次单跳 MTR：本机无 ICMP 权限时跳过。
-// 回环地址的 TTL 不会被扣减，因此 TTL=1 也能拿到回包。
+// TestMTRProbeStrictRequiresRawSocket 锁定服务端任务路径不降级。
+//
+// 能力已声明为 raw 级：任务到达时若原始套接字不可用，必须返回明确中文错误，
+// 而不是悄悄降级成「中间跳全丢包」的结果；本地 CLI（RunProbeLocal）才允许降级。
+func TestMTRProbeStrictRequiresRawSocket(t *testing.T) {
+	if !mtrPlatformSupported() {
+		t.Skipf("%s 不支持 MTR，跳过", runtime.GOOS)
+	}
+	if mtrRawSocketUsable() {
+		t.Skip("本机具备原始 ICMP 套接字权限，无法构造降级场景")
+	}
+	job := model.Job{
+		Kind:   KindMTR,
+		Target: "127.0.0.1",
+		MTR:    &model.MTROptions{Rounds: 1, IntervalMS: 200, MaxTTL: 2},
+	}
+	if _, err := MTRProbe(context.Background(), job, true); err == nil ||
+		!strings.Contains(err.Error(), "原始 ICMP 套接字") {
+		t.Fatalf("MTRProbe 在无原始套接字权限时应明确报错，实际: %v", err)
+	}
+	// RunProbe 是服务端任务入口，绝不能悄悄把降级开关打开。
+	if _, err := RunProbe(context.Background(), job, true); err == nil ||
+		!strings.Contains(err.Error(), "原始 ICMP 套接字") {
+		t.Fatalf("RunProbe 在无原始套接字权限时应明确报错，实际: %v", err)
+	}
+	// 本地 CLI 路径允许降级：非特权 ICMP 也不可用时跳过。
+	if !MTRFallbackAvailable() {
+		t.Skip("本机连非特权 ICMP 都不可用，跳过降级断言")
+	}
+	outcome, err := RunProbeLocal(context.Background(), job, true)
+	if err != nil {
+		t.Fatalf("本地 CLI 路径应能降级运行: %v", err)
+	}
+	var report MTRReport
+	if err := json.Unmarshal(outcome.Data, &report); err != nil {
+		t.Fatalf("降级结果无法解析: %v", err)
+	}
+	if !report.Reached || len(report.Hops) == 0 {
+		t.Fatalf("降级路径仍应测到目标跳: %+v", report)
+	}
+	for _, hop := range report.Hops[:len(report.Hops)-1] {
+		if hop.Recv != 0 {
+			t.Fatalf("降级路径中间跳不应有回包（内核不交付 Time Exceeded）: %+v", hop)
+		}
+	}
+}
+
+// TestMTRProbeLoopback 用真实套接字跑一次单跳 MTR（本地 CLI 语义，允许降级）。
+// 本机既无原始套接字权限、也无非特权 ICMP 时跳过；回环地址的 TTL 不会被扣减，
+// 因此 TTL=1 也能拿到回包。
 func TestMTRProbeLoopback(t *testing.T) {
 	if !mtrPlatformSupported() {
 		t.Skipf("%s 不支持 MTR，跳过", runtime.GOOS)
 	}
-	report, err := MTRProbe(context.Background(), model.Job{
+	report, err := mtrProbe(context.Background(), model.Job{
 		Kind:   KindMTR,
 		Target: "127.0.0.1",
 		MTR:    &model.MTROptions{Rounds: 2, IntervalMS: 200, MaxTTL: 2},
-	}, true)
+	}, true, true)
 	if err != nil {
 		t.Skipf("本机无法创建 ICMP 套接字，跳过：%v", err)
 	}

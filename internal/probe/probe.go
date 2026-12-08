@@ -242,7 +242,21 @@ func isZeroIPBytes(b []byte) bool {
 
 // runProbe 执行一次进程内探针。这些探针不依赖任何外部二进制，
 // 因此 OpenWrt 等精简系统上也能直接用。
+//
+// 服务端任务路径：MTR 要求原始 ICMP 套接字（probe.mtr.v1 只在原始套接字可用时上报），
+// 不可用时直接报错，不会静默降级成「只有目标跳」的结果。
 func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, error) {
+	return runProbe(ctx, job, allowPrivate, false)
+}
+
+// RunProbeLocal 执行一次本地 CLI 探针：仅 MTR 与 RunProbe 不同——原始套接字不可用时
+// 允许降级到非特权 ICMP（中间跳不可见，只有目标跳有延迟），供本机排障验证。
+// 服务端下发的任务一律走 RunProbe，不得使用本函数。
+func RunProbeLocal(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, error) {
+	return runProbe(ctx, job, allowPrivate, true)
+}
+
+func runProbe(ctx context.Context, job model.Job, allowPrivate, allowMTRFallback bool) (Outcome, error) {
 	switch ProbeKind(job) {
 	case KindPing:
 		report, err := PingProbe(ctx, job, allowPrivate)
@@ -263,7 +277,7 @@ func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, e
 		report, err := DNSProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
 	case KindMTR:
-		report, err := MTRProbe(ctx, job, allowPrivate)
+		report, err := mtrProbe(ctx, job, allowPrivate, allowMTRFallback)
 		return marshalProbe(report, err)
 	default:
 		return Outcome{}, fmt.Errorf("未知探针类型：%s", job.Kind)

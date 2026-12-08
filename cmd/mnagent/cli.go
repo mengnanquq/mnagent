@@ -86,7 +86,10 @@ func handleDiagCLI(cfg *config.Config, log *slog.Logger) error {
 	// MTR 需要读到 Time Exceeded：原始套接字可用时才是完整能力，
 	// 非特权 ping socket 只能拿到目标的 Echo Reply（中间跳恒为丢包）。
 	if probe.MTRSupported() {
-		fmt.Println("  • MTR 逐跳:   🟢 可用 (ICMP 逐跳统计，已上报 probe.mtr.v1)")
+		fmt.Println("  • MTR 逐跳:   🟢 可用 (原始 ICMP 套接字正常，已上报 probe.mtr.v1)")
+	} else if probe.MTRFallbackAvailable() {
+		fmt.Println("  • MTR 逐跳:   🟡 仅目标跳可见 (无原始套接字权限，中间跳收不到 Time Exceeded；" +
+			"不上报 probe.mtr.v1，仅本地 -probe-kind mtr 可降级运行)")
 	} else {
 		fmt.Println("  • MTR 逐跳:   ⚪️ 不可用 (平台或权限不支持，不上报 probe.mtr.v1)")
 	}
@@ -267,6 +270,9 @@ func buildLocalProbeJob(cfg *config.Config) (model.Job, error) {
 // handleProbeCLI 本地执行探针任务，直接在终端打印结构化诊断结果。
 func handleProbeCLI(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	rnr := runner.NewRunnerFull(cfg.Binary, cfg.MiaospeedBinary, cfg.GHProxy, cfg.AllowPrivateProbes, log)
+	// 本地命令行允许 MTR 降级（服务端任务不允许）：本机没有原始套接字权限时
+	// 仍能验证目标连通性，只是中间跳不可见。下面会给出一行明确提示。
+	rnr.SetMTRFallback(true)
 	job, err := buildLocalProbeJob(cfg)
 	if err != nil {
 		return err
@@ -274,6 +280,9 @@ func handleProbeCLI(ctx context.Context, cfg *config.Config, log *slog.Logger) e
 
 	fmt.Println("================================================================")
 	fmt.Printf("  ⚡ mnagent 本地网络探针执行: [%s] -> %s\n", strings.ToUpper(job.Kind), job.Target)
+	if job.Kind == "mtr" && !probe.MTRSupported() {
+		fmt.Println("  ⚠️ 本机无原始 ICMP 套接字权限：以非特权模式运行，中间跳不可见（仅目标跳可测）")
+	}
 	fmt.Println("================================================================")
 
 	res := rnr.Run(ctx, job)

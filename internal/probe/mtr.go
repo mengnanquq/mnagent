@@ -134,13 +134,25 @@ func normalizeMTRParams(opts *model.MTROptions) (mtrParams, error) {
 	return params, nil
 }
 
-// MTRProbe 执行一次 ICMP MTR 探测。
+// MTRProbe 执行一次 ICMP MTR 探测（服务端任务路径）。
+//
+// 服务端任务**必须**走原始 ICMP 套接字：能力只在本机原始套接字可用时才上报
+// probe.mtr.v1，因此任务到达时若原始套接字不可用，直接返回明确中文错误，
+// 绝不静默降级——降级后中间跳恒为丢包，却仍声称是完整的逐跳结果。
+// （本地 CLI 诊断走 RunProbeLocal → mtrProbe(..., allowFallback=true)。）
 //
 // 与 ping/trace 同口径的 SSRF 拦截：目标解析出的 IP 落在私网/回环/云元数据段时，
-// 未开启 -allow-private-probes 一律拒绝。套接字优先原始 ICMP（能收到 Time Exceeded），
-// 权限不足时才降级到非特权 ping socket——降级后内核只把 Echo Reply 交给用户态，
-// 中间跳基本收不到响应（D4/R6 记录的硬限制），结果会照实体现为丢包。
+// 未开启 -allow-private-probes 一律拒绝。
 func MTRProbe(ctx context.Context, job model.Job, allowPrivate bool) (MTRReport, error) {
+	return mtrProbe(ctx, job, allowPrivate, false)
+}
+
+// mtrProbe 是 MTR 的内部实现。
+//
+// allowFallback 只允许本地 CLI 诊断路径为 true：原始套接字不可用时降级到非特权
+// ping socket，此时内核只把 Echo Reply 交给用户态，中间跳收不到 Time Exceeded
+// （D4/R6 记录的硬限制），结果会如实体现为中间跳丢包、只有目标跳有延迟。
+func mtrProbe(ctx context.Context, job model.Job, allowPrivate, allowFallback bool) (MTRReport, error) {
 	target := strings.TrimSpace(job.Target)
 	report := MTRReport{Kind: KindMTR, Target: target, Protocol: "icmp", Hops: []MTRHop{}}
 
@@ -176,7 +188,7 @@ func MTRProbe(ctx context.Context, job model.Job, allowPrivate bool) (MTRReport,
 		return report, fmt.Errorf("生成 MTR 随机载荷失败：%w", err)
 	}
 
-	conn, udp, err := openMTRConn(ipv6)
+	conn, udp, err := openMTRRunConn(ipv6, allowFallback)
 	if err != nil {
 		return report, err
 	}
@@ -199,31 +211,56 @@ func MTRProbe(ctx context.Context, job model.Job, allowPrivate bool) (MTRReport,
 
 // ---------- 套接字 ----------
 
-// openMTRConn 打开 MTR 用的 ICMP 套接字。
+// openMTRRunConn 打开 MTR 运行用的 ICMP 套接字。
 //
 // 顺序是「原始套接字 → 非特权 ping socket」，与 ping 的正相反，原因见文件头：
 // MTR 的价值全在 Time Exceeded，而 Linux 的非特权 ping socket 只会把 Echo Reply
-// 交付用户态（时间超时报文进内核错误队列，x/net/icmp 读不到）。所以有权限时
-// 必须走原始套接字；没有权限时降级运行并在结果里如实体现为中间跳丢包。
-func openMTRConn(isV6 bool) (*icmp.PacketConn, bool, error) {
+// 交付用户态（时间超时报文进内核错误队列，x/net/icmp 读不到）。
+// 只有 allowFallback（本地 CLI 诊断）才允许退到非特权 socket；服务端任务直接报错。
+func openMTRRunConn(isV6 bool, allowFallback bool) (*icmp.PacketConn, bool, error) {
+	networks := mtrRawNetworks(isV6)
+	if allowFallback {
+		networks = append(append([]string{}, networks...), mtrUDPNetworks(isV6)...)
+	}
+	conn, udp, err := openMTRConn(networks)
+	if err != nil {
+		if allowFallback {
+			return nil, false, fmt.Errorf("无法创建 ICMP 套接字：%w（原始套接字需要 CAP_NET_RAW / root；"+
+				"非特权 ICMP 需要 net.ipv4.ping_group_range；可执行 mnagent -diag 检查）", err)
+		}
+		return nil, false, fmt.Errorf("无法创建原始 ICMP 套接字：%w（MTR 需要 CAP_NET_RAW 或 root 才能接收 "+
+			"Time Exceeded；可执行 mnagent -diag 检查，或本地用 mnagent -probe-kind mtr 以非特权模式验证）", err)
+	}
+	return conn, udp, nil
+}
+
+// openMTRConn 按给定顺序尝试创建 ICMP 套接字，返回是否为非特权（udp）套接字。
+func openMTRConn(networks []string) (*icmp.PacketConn, bool, error) {
 	var errs []string
-	for _, network := range mtrNetworks(isV6) {
+	for _, network := range networks {
 		conn, err := icmp.ListenPacket(network, "")
 		if err == nil {
 			return conn, strings.HasPrefix(network, "udp"), nil
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", network, err))
 	}
-	return nil, false, fmt.Errorf("无法创建 ICMP 套接字：%s（MTR 需要原始套接字权限（CAP_NET_RAW / root），"+
-		"或允许非特权 ICMP 的 ping_group_range；可执行 mnagent -diag 检查）", strings.Join(errs, "；"))
+	return nil, false, errors.New(strings.Join(errs, "；"))
 }
 
-// mtrNetworks 返回 MTR 的套接字尝试顺序：先原始套接字，再非特权 ping socket。
-func mtrNetworks(isV6 bool) []string {
+// mtrRawNetworks 返回原始 ICMP 套接字候选（能收到 Time Exceeded）。
+func mtrRawNetworks(isV6 bool) []string {
 	if isV6 {
-		return []string{"ip6:ipv6-icmp", "udp6"}
+		return []string{"ip6:ipv6-icmp"}
 	}
-	return []string{"ip4:icmp", "udp4"}
+	return []string{"ip4:icmp"}
+}
+
+// mtrUDPNetworks 返回非特权 ping socket 候选（只能收到 Echo Reply）。
+func mtrUDPNetworks(isV6 bool) []string {
+	if isV6 {
+		return []string{"udp6"}
+	}
+	return []string{"udp4"}
 }
 
 // mtrConn 是 MTR 循环依赖的最小连接接口，抽出来便于用假连接做单测。
@@ -724,21 +761,52 @@ func mtrPlatformSupported() bool {
 	}
 }
 
-// mtrSupportedOnce 在启动时探测一次本机能否创建 ICMP 套接字：能力上报必须与
-// 实际可用一致，否则服务端会下发注定失败（或结果失真）的 mtr 任务。
+// mtrSupportedOnce 在启动时探测一次本机**原始** ICMP 套接字是否可用。
+//
+// 能力上报必须与「完整能力」一致：非特权 ping socket 虽然能发 echo、能收到目标
+// 的 Echo Reply，却收不到 Time Exceeded（中间跳恒为丢包），拿它当可用依据会让
+// 无 CAP_NET_RAW 的探针被服务端选中，却只产出「只有目标跳」的假逐跳结果。
+// 因此 probe.mtr.v1 只在原始套接字可用时上报；非特权路径仅留给本地 CLI 诊断。
 var mtrSupportedOnce = sync.OnceValue(func() bool {
-	if !mtrPlatformSupported() {
+	return mtrRawSocketUsable()
+})
+
+// mtrFallbackOnce 探测「原始套接字不可用、但非特权 ICMP 可用」的降级状态，
+// 仅供 -diag 提示与本机 CLI 验证，不作为能力上报依据。
+var mtrFallbackOnce = sync.OnceValue(func() bool {
+	if mtrRawSocketUsable() {
 		return false
 	}
-	conn, _, err := openMTRConn(false)
-	if err != nil {
+	conn, udp, err := openMTRConn(mtrUDPNetworks(false))
+	if err != nil || !udp {
 		return false
 	}
 	_ = conn.Close()
 	return true
 })
 
-// MTRSupported 报告本平台与本机权限是否支持 MTR（进程内只探测一次，供能力上报与 -diag 共用）。
+// mtrRawSocketUsable 探测本机能否创建原始 ICMP 套接字（平台不支持时恒为 false）。
+func mtrRawSocketUsable() bool {
+	if !mtrPlatformSupported() {
+		return false
+	}
+	conn, udp, err := openMTRConn(mtrRawNetworks(false))
+	if err != nil || udp {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// MTRSupported 报告本平台与本机权限是否支持完整 MTR（原始 ICMP 套接字可用）。
+// 进程内只探测一次，供能力上报、-diag 与测试共用。
 func MTRSupported() bool {
 	return mtrSupportedOnce()
+}
+
+// MTRFallbackAvailable 报告本机是否只能以非特权模式跑 MTR（原始套接字不可用、
+// 但非特权 ICMP 可用）。这类探针不上报 probe.mtr.v1，服务端不会下发 mtr 任务；
+// 仅本地 CLI（mnagent -probe-kind mtr）会降级运行，且中间跳不可见。
+func MTRFallbackAvailable() bool {
+	return mtrFallbackOnce()
 }
