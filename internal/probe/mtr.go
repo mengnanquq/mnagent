@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -50,6 +51,9 @@ const (
 	mtrMinWindow = 500 * time.Millisecond
 	// mtrMinRoundBudget 是启动新一轮所需的最小剩余时间，避免为半轮白白多发探测。
 	mtrMinRoundBudget = 100 * time.Millisecond
+	// mtrSendPacing 是同一轮相邻两个探测的间隔：把突发铺开可以降低对沿途设备与
+	// 本机 ICMP 限速的瞬时压力。它仍从该轮时间窗里扣除，因此总时长不变。
+	mtrSendPacing = 2 * time.Millisecond
 
 	mtrPayloadSize = 32
 	mtrReadBufSize = 1500
@@ -177,10 +181,13 @@ func mtrProbe(ctx context.Context, job model.Job, allowPrivate, allowFallback bo
 	}
 	report.ResolvedIP = resolved
 
-	runID, err := mtrRunID()
+	// echo ID 由进程内分配器保证不重复：并发 MTR 共用原始套接字读到全机 ICMP，
+	// ID 碰撞会让两个任务互相串包。
+	runID, err := mtrIDs.acquire()
 	if err != nil {
-		return report, fmt.Errorf("生成 MTR 探测标识失败：%w", err)
+		return report, err
 	}
+	defer mtrIDs.release(runID)
 	// 随机载荷同时充当 cookie：非特权 ping socket 的回包 ID 由内核改写，
 	// 只能靠 seq + 载荷内容确认归属。
 	payload := make([]byte, mtrPayloadSize)
@@ -411,7 +418,14 @@ func (c mtrClassifier) classify(data []byte, src net.IP) (mtrEvent, bool) {
 		if inner[0] != c.quotedEchoType() {
 			return mtrEvent{}, false
 		}
+		// 原始套接字下 echo ID 是自己设置的，必须匹配（含 IPv6）。
 		if !c.udp && int(binary.BigEndian.Uint16(inner[4:6])) != c.runID {
+			return mtrEvent{}, false
+		}
+		// 引用报文带上了 echo 载荷时（部分路由器会多引用几十字节）再做一次 cookie
+		// 校验；只引用 8 字节头时无法校验载荷，降级为上面的 ID 校验
+		// （非特权 socket 的 ID 由内核改写，此时只能依赖目标地址 + seq + 来源）。
+		if !c.quotedPayloadMatches(inner[8:]) {
 			return mtrEvent{}, false
 		}
 		return c.eventFromSeq(int(binary.BigEndian.Uint16(inner[6:8])), src, false)
@@ -464,7 +478,11 @@ func (c mtrClassifier) decodeSeq(seq int) (ttl, round int, ok bool) {
 }
 
 // quotedEcho 从 Time Exceeded 的原始数据报里取出目标地址与内嵌的 ICMP echo 头。
-// 只接受「目标地址 + 8 字节 echo 头」都在的最小引用（RFC 792 要求至少这么多）。
+//
+// 返回值 inner 是原始数据报 IP 头之后的部分：前 8 字节是内嵌 ICMP 头
+// （type/code/checksum/ID/seq），之后可能还有路由器多引用的 echo 载荷
+// （RFC 792 至少引用 8 字节，Linux/多数路由器只引用这么多）。
+// 只接受「目标地址 + 8 字节 echo 头」都在的最小引用。
 func (c mtrClassifier) quotedEcho(data []byte) (inner []byte, dst net.IP, ok bool) {
 	if c.isV6 {
 		const v6HeaderLen = 40
@@ -482,6 +500,18 @@ func (c mtrClassifier) quotedEcho(data []byte) (inner []byte, dst net.IP, ok boo
 		return nil, nil, false
 	}
 	return data[headerLen:], net.IP(append([]byte(nil), data[16:20]...)), true
+}
+
+// quotedPayloadMatches 校验 Time Exceeded 引用的 echo 载荷是否属于本次探测。
+//
+// 只引用 8 字节 ICMP 头（RFC 792 的最小引用，最常见）时无从校验，按「不可判定」
+// 放行、由调用方的 ID 校验兜底；引用长度足够时按前缀严格比对——这样即使同机
+// 另一个 mtr 恰好用了同一 ID（理论上不会，但 ID 空间只有 16 位），也不会串包。
+func (c mtrClassifier) quotedPayloadMatches(quoted []byte) bool {
+	if len(c.payload) == 0 || len(quoted) < len(c.payload) {
+		return true
+	}
+	return bytes.Equal(quoted[:len(c.payload)], c.payload)
 }
 
 // mtrSameIP 判断两个地址是否为同一目标（兼容 4/16 字节表示）。
@@ -523,8 +553,9 @@ func runMTR(ctx context.Context, report MTRReport, params mtrParams, conn mtrCon
 		}
 		deadline := time.Now().Add(window)
 
-		// 1) 本轮把 1..currentMaxTTL 的探测一次发完：逐跳等待会让 30 跳 × 10 轮
-		// 轻易超过任务超时，突发发送后用 seq 还原归属是 MTR 的常规做法。
+		// 1) 本轮把 1..currentMaxTTL 的探测连续发完（相邻包间隔 mtrSendPacing，
+		// 把突发铺开）：逐跳等待会让 30 跳 × 10 轮轻易超过任务超时，
+		// 发送后用 seq 还原归属是 MTR 的常规做法。间隔从本轮时间窗里扣除。
 		sentTTLs := make([]int, 0, currentMaxTTL)
 		sendAt := make(map[int]time.Time, currentMaxTTL)
 		for ttl := 1; ttl <= currentMaxTTL; ttl++ {
@@ -532,10 +563,27 @@ func runMTR(ctx context.Context, report MTRReport, params mtrParams, conn mtrCon
 				break
 			}
 			if err := conn.send(ttl, mtrSeq(params.maxTTL, round, ttl), payload); err != nil {
-				return report, fmt.Errorf("发送 MTR 探测失败：%w", err)
+				// 取消/超时会关闭套接字，正在阻塞的 send 会因此失败：这属于正常终止，
+				// 已发出的探测照实计数、未发出的不算丢包（与 README 口径一致）。
+				// 只有 ctx 仍有效时才是真正的套接字错误。
+				if ctx.Err() == nil {
+					return report, fmt.Errorf("发送 MTR 探测失败：%w", err)
+				}
+				break
 			}
 			sentTTLs = append(sentTTLs, ttl)
 			sendAt[ttl] = time.Now()
+			if ttl < currentMaxTTL {
+				sleepCtx(ctx, mtrSendPacing)
+			}
+		}
+		if ctx.Err() != nil {
+			// 取消/超时：不再收包，把本轮已发出的探测记入 sent 后结束。
+			for _, ttl := range sentTTLs {
+				agg.markSent(ttl)
+			}
+			rounds++
+			break
 		}
 
 		// 2) 收集本轮回包。迟到的上一轮报文（round 不匹配）与重复回包直接丢弃。
@@ -610,17 +658,56 @@ func mtrIPString(ip net.IP) string {
 	return ip.String()
 }
 
-// mtrRunID 生成本次探测的随机 echo ID。
-func mtrRunID() (int, error) {
-	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, err
+// mtrIDSpace 是 echo ID 的取值空间（16 位，0 保留不用）。
+const mtrIDSpace = 1 << 16
+
+// mtrIDAllocator 为进程内并发的 MTR 探测分配互不重复的 echo ID。
+//
+// 原始套接字会读到全机 ICMP，回包与 Time Exceeded 都靠 16 位 echo ID 归属；
+// 轻任务并发上限为 8，纯随机 ID 存在生日碰撞风险——两个 mtr 抢到同一 ID 时
+// 会把对方的回包算进自己的结果（串包）。这里用「随机起点 + 全局原子计数器 +
+// 占用登记」保证进程内不重复：分配时跳过已占用 ID，探测结束释放。
+type mtrIDAllocator struct {
+	mu   sync.Mutex
+	used map[int]bool
+	next atomic.Uint32
+}
+
+func newMTRIDAllocator() *mtrIDAllocator {
+	a := &mtrIDAllocator{used: map[int]bool{}}
+	var seed [4]byte
+	if _, err := rand.Read(seed[:]); err == nil {
+		a.next.Store(binary.BigEndian.Uint32(seed[:]))
 	}
-	id := int(binary.BigEndian.Uint16(b[:]))
+	return a
+}
+
+// mtrIDs 是进程级共享分配器（所有并发 MTR 任务共用）。
+var mtrIDs = newMTRIDAllocator()
+
+// acquire 分配一个当前未被占用的 echo ID（1..65535）。
+func (a *mtrIDAllocator) acquire() (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for range mtrIDSpace {
+		id := int(a.next.Add(1) % mtrIDSpace)
+		if id == 0 || a.used[id] {
+			continue
+		}
+		a.used[id] = true
+		return id, nil
+	}
+	return 0, errors.New("MTR 探测标识已耗尽（进程内并发探测过多）")
+}
+
+// release 释放探测结束占用的 ID。
+func (a *mtrIDAllocator) release(id int) {
 	if id == 0 {
-		id = 1
+		return
 	}
-	return id, nil
+	a.mu.Lock()
+	delete(a.used, id)
+	a.mu.Unlock()
 }
 
 // ---------- 聚合统计 ----------
@@ -796,6 +883,12 @@ func mtrRawSocketUsable() bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+// MTRPlatformSupported 报告本平台是否实现并验证过 MTR（当前仅 Linux 与 macOS）。
+// 与 MTRSupported 的区别：本函数只看平台，不看本机权限（供 CLI/-diag 区分文案）。
+func MTRPlatformSupported() bool {
+	return mtrPlatformSupported()
 }
 
 // MTRSupported 报告本平台与本机权限是否支持完整 MTR（原始 ICMP 套接字可用）。

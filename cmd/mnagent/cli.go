@@ -280,8 +280,16 @@ func handleProbeCLI(ctx context.Context, cfg *config.Config, log *slog.Logger) e
 
 	fmt.Println("================================================================")
 	fmt.Printf("  ⚡ mnagent 本地网络探针执行: [%s] -> %s\n", strings.ToUpper(job.Kind), job.Target)
-	if job.Kind == "mtr" && !probe.MTRSupported() {
-		fmt.Println("  ⚠️ 本机无原始 ICMP 套接字权限：以非特权模式运行，中间跳不可见（仅目标跳可测）")
+	// MTR 的降级提示要区分原因：平台没实现、没有原始套接字权限（可降级）、
+	// 连非特权 ICMP 都不可用（本次会直接报错）。
+	switch {
+	case job.Kind != "mtr" || probe.MTRSupported():
+	case !probe.MTRPlatformSupported():
+		fmt.Printf("  ⚠️ %s 暂不支持 MTR（v1 仅 Linux/macOS 实现），本次执行会直接返回该错误\n", runtime.GOOS)
+	case probe.MTRFallbackAvailable():
+		fmt.Println("  ⚠️ 本机无原始 ICMP 套接字权限（缺 CAP_NET_RAW/root）：以非特权模式运行，中间跳不可见（仅目标跳可测）")
+	default:
+		fmt.Println("  ⚠️ 本机无法创建 ICMP 套接字（原始套接字需要 CAP_NET_RAW/root，非特权 ICMP 需要 net.ipv4.ping_group_range）：本次执行会直接报错")
 	}
 	fmt.Println("================================================================")
 

@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net"
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 
 	"github.com/mengnanquq/mnagent/internal/model"
 )
@@ -114,6 +117,88 @@ func mtrTimeExceededPacket(t *testing.T, id, seq int, dst net.IP) []byte {
 	}).Marshal(nil)
 	if err != nil {
 		t.Fatalf("构造 time exceeded 失败: %v", err)
+	}
+	return data
+}
+
+// mtrTimeExceededPacketWithPayload 构造把 echo 载荷也引用进去的 Time Exceeded
+// （部分路由器会引用超过 8 字节）。quotePayload=false 时退化为只引用 ICMP 头。
+func mtrTimeExceededPacketWithPayload(t *testing.T, id, seq int, dst net.IP, payload []byte, quotePayload bool) []byte {
+	t.Helper()
+	inner, err := (&icmp.Message{
+		Type: ipv4.ICMPTypeEcho,
+		Body: &icmp.Echo{ID: id, Seq: seq, Data: payload},
+	}).Marshal(nil)
+	if err != nil {
+		t.Fatalf("构造内嵌 echo 失败: %v", err)
+	}
+	quoted := make([]byte, 20, 20+len(inner))
+	quoted[0] = 0x45
+	binary.BigEndian.PutUint16(quoted[2:4], uint16(20+len(inner)))
+	quoted[8] = 64
+	quoted[9] = 1
+	copy(quoted[12:16], net.ParseIP("10.1.2.3").To4())
+	copy(quoted[16:20], dst.To4())
+	if quotePayload {
+		quoted = append(quoted, inner...)
+	} else {
+		quoted = append(quoted, inner[:8]...)
+	}
+	data, err := (&icmp.Message{
+		Type: ipv4.ICMPTypeTimeExceeded,
+		Body: &icmp.TimeExceeded{Data: quoted},
+	}).Marshal(nil)
+	if err != nil {
+		t.Fatalf("构造 time exceeded 失败: %v", err)
+	}
+	return data
+}
+
+// mtrEchoReplyV6Packet 构造 ICMPv6 echo reply 报文。
+func mtrEchoReplyV6Packet(t *testing.T, id, seq int, payload []byte) []byte {
+	t.Helper()
+	data, err := (&icmp.Message{
+		Type: ipv6.ICMPTypeEchoReply,
+		Body: &icmp.Echo{ID: id, Seq: seq, Data: payload},
+	}).Marshal(nil)
+	if err != nil {
+		t.Fatalf("构造 ICMPv6 echo reply 失败: %v", err)
+	}
+	return data
+}
+
+// mtrTimeExceededV6Packet 构造 ICMPv6 Time Exceeded，内嵌发往 dst 的 echo 请求。
+// quotePayload 为 false 时只引用 8 字节 ICMPv6 头（真实路由器的常见做法）。
+func mtrTimeExceededV6Packet(t *testing.T, id, seq int, dst net.IP, payload []byte, quotePayload bool) []byte {
+	t.Helper()
+	inner, err := (&icmp.Message{
+		Type: ipv6.ICMPTypeEchoRequest,
+		Body: &icmp.Echo{ID: id, Seq: seq, Data: payload},
+	}).Marshal(nil)
+	if err != nil {
+		t.Fatalf("构造内嵌 ICMPv6 echo 失败: %v", err)
+	}
+	if dst.To4() != nil || dst.To16() == nil {
+		t.Fatalf("ICMPv6 测试目标必须是 IPv6: %v", dst)
+	}
+	quoted := make([]byte, 40, 40+len(inner))
+	quoted[0] = 0x60 // IPv6
+	binary.BigEndian.PutUint16(quoted[4:6], uint16(len(inner)))
+	quoted[6] = 58 // ICMPv6
+	quoted[7] = 64 // hop limit
+	copy(quoted[8:24], net.ParseIP("2001:db8::1").To16())
+	copy(quoted[24:40], dst.To16())
+	if quotePayload {
+		quoted = append(quoted, inner...)
+	} else {
+		quoted = append(quoted, inner[:8]...)
+	}
+	data, err := (&icmp.Message{
+		Type: ipv6.ICMPTypeTimeExceeded,
+		Body: &icmp.TimeExceeded{Data: quoted},
+	}).Marshal(nil)
+	if err != nil {
+		t.Fatalf("构造 ICMPv6 time exceeded 失败: %v", err)
 	}
 	return data
 }
@@ -684,5 +769,315 @@ func TestMTRProbeLoopback(t *testing.T) {
 	}
 	if hop.AvgMs <= 0 || hop.StddevMs < 0 || hop.LastMs <= 0 {
 		t.Fatalf("回环延迟统计异常: %+v", hop)
+	}
+}
+
+// ---------- 并发隔离 / 取消 / IPv6 与降级分类 ----------
+
+// TestMTRIDAllocatorUnique 验证进程内并发分配不重复、耗尽时报错、释放后可复用。
+func TestMTRIDAllocatorUnique(t *testing.T) {
+	alloc := newMTRIDAllocator()
+	const workers = 8
+	const perWorker = 64
+	var (
+		mu   sync.Mutex
+		seen = map[int]bool{}
+		wg   sync.WaitGroup
+	)
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				id, err := alloc.acquire()
+				if err != nil {
+					errs <- err
+					return
+				}
+				mu.Lock()
+				if seen[id] {
+					mu.Unlock()
+					errs <- fmt.Errorf("分配了重复 ID %d", id)
+					return
+				}
+				seen[id] = true
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("分配数量 = %d，期望 %d", len(seen), workers*perWorker)
+	}
+	if id, err := alloc.acquire(); err != nil || id == 0 || seen[id] {
+		t.Fatalf("继续分配应得到未占用 ID: id=%d err=%v", id, err)
+	}
+	// 释放后可以复用：清空登记表再分配必须成功。
+	for id := range seen {
+		alloc.release(id)
+	}
+	if _, err := alloc.acquire(); err != nil {
+		t.Fatalf("释放后应能继续分配: %v", err)
+	}
+}
+
+// TestMTRIDAllocatorExhausted 覆盖 ID 空间耗尽：不阻塞、不返回重复值。
+func TestMTRIDAllocatorExhausted(t *testing.T) {
+	alloc := newMTRIDAllocator()
+	ids := make([]int, 0, mtrIDSpace)
+	for {
+		id, err := alloc.acquire()
+		if err != nil {
+			if !strings.Contains(err.Error(), "已耗尽") {
+				t.Fatalf("耗尽时的错误文案异常: %v", err)
+			}
+			break
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) != mtrIDSpace-1 {
+		t.Fatalf("可用 ID 数量 = %d，期望 %d", len(ids), mtrIDSpace-1)
+	}
+	alloc.release(ids[0])
+	if id, err := alloc.acquire(); err != nil || id != ids[0] {
+		t.Fatalf("释放后应立刻可复用该 ID: id=%d want=%d err=%v", id, ids[0], err)
+	}
+}
+
+// cancelSendMTRConn 在第 abortAt 次发送时取消 context 并返回套接字错误，
+// 模拟「任务取消/超时 → 套接字被关闭 → 正在阻塞的 send 失败」。
+type cancelSendMTRConn struct {
+	fakeMTRConn
+	cancel  context.CancelFunc
+	abortAt int
+}
+
+func (f *cancelSendMTRConn) send(ttl, seq int, payload []byte) error {
+	if len(f.sent)+1 == f.abortAt {
+		f.cancel()
+		return net.ErrClosed
+	}
+	return f.fakeMTRConn.send(ttl, seq, payload)
+}
+
+// TestRunMTRCancelDuringSend 验证发包阶段被取消时返回已聚合的部分结果而不是错误，
+// 且未发出的探测不被算成丢包。
+func TestRunMTRCancelDuringSend(t *testing.T) {
+	const (
+		maxTTL = 5
+		rounds = 3
+		runID  = 0x6f6f
+	)
+	payload := []byte("0123456789abcdefghijklmnopqrstuv")
+	params := mtrParams{rounds: rounds, interval: time.Second, maxTTL: maxTTL}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := &cancelSendMTRConn{cancel: cancel, abortAt: 3}
+	report, err := runMTR(ctx, MTRReport{Kind: KindMTR, Target: "1.1.1.1", MaxTTL: maxTTL}, params,
+		conn, net.ParseIP("1.1.1.1"), false, false, runID, payload)
+	if err != nil {
+		t.Fatalf("取消期间的 send 失败不应作为错误返回: %v", err)
+	}
+	if len(conn.sent) != 2 {
+		t.Fatalf("取消前应只发出 2 个探测，实际 %+v", conn.sent)
+	}
+	if report.Rounds != 1 {
+		t.Fatalf("参与执行的轮数 = %d，期望 1", report.Rounds)
+	}
+	if len(report.Hops) != 2 {
+		t.Fatalf("未发出的探测不应出现在 hops 中: %+v", report.Hops)
+	}
+	for _, hop := range report.Hops {
+		if hop.Sent != 1 || hop.Recv != 0 || hop.LossPct != 100 {
+			t.Fatalf("第 %d 跳统计异常: %+v", hop.TTL, hop)
+		}
+	}
+}
+
+// TestMTRConcurrentSessionsNoCrosstalk 用 8 个并发 runMTR 模拟轻任务并发上限：
+// 每个 fake conn 都喂入全部 8 个会话的 Time Exceeded，各会话必须只认自己的回包。
+func TestMTRConcurrentSessionsNoCrosstalk(t *testing.T) {
+	const (
+		sessions = 8
+		maxTTL   = 3
+		rounds   = 1
+	)
+	params := mtrParams{rounds: rounds, interval: time.Second, maxTTL: maxTTL}
+	target := net.ParseIP("1.1.1.1")
+
+	runIDs := make([]int, sessions)
+	for i := range runIDs {
+		id, err := mtrIDs.acquire()
+		if err != nil {
+			t.Fatalf("分配 ID 失败: %v", err)
+		}
+		defer mtrIDs.release(id)
+		runIDs[i] = id
+	}
+	for i := 0; i < sessions; i++ {
+		for j := i + 1; j < sessions; j++ {
+			if runIDs[i] == runIDs[j] {
+				t.Fatalf("并发会话拿到了重复 ID: %d", runIDs[i])
+			}
+		}
+	}
+
+	payloads := make([][]byte, sessions)
+	for i := range payloads {
+		payloads[i] = make([]byte, mtrPayloadSize)
+		payloads[i][0] = byte(i + 1)
+	}
+
+	type result struct {
+		report MTRReport
+		err    error
+	}
+	results := make([]result, sessions)
+	var wg sync.WaitGroup
+	for i := 0; i < sessions; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			reads := make([]fakeMTRRead, 0, sessions)
+			for j := 0; j < sessions; j++ {
+				reads = append(reads, fakeMTRRead{
+					data: mtrTimeExceededPacket(t, runIDs[j], mtrSeq(maxTTL, 0, 1), target),
+					src:  net.ParseIP(fmt.Sprintf("10.9.0.%d", j+1)),
+				})
+			}
+			reads = append(reads, fakeMTRRead{err: os.ErrDeadlineExceeded})
+			conn := &fakeMTRConn{reads: reads}
+			report, err := runMTR(context.Background(),
+				MTRReport{Kind: KindMTR, Target: target.String(), MaxTTL: maxTTL},
+				params, conn, target, false, false, runIDs[i], payloads[i])
+			results[i] = result{report: report, err: err}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("会话 %d 执行失败: %v", i, res.err)
+		}
+		if len(res.report.Hops) != maxTTL {
+			t.Fatalf("会话 %d 跳数异常: %+v", i, res.report.Hops)
+		}
+		wantIP := fmt.Sprintf("10.9.0.%d", i+1)
+		if hop := res.report.Hops[0]; hop.IP != wantIP || hop.Recv != 1 || hop.LossPct != 0 {
+			t.Fatalf("会话 %d 出现串包：第 1 跳 = %+v，期望 ip=%s recv=1", i, hop, wantIP)
+		}
+		for _, hop := range res.report.Hops[1:] {
+			if hop.Recv != 0 {
+				t.Fatalf("会话 %d 把别人的回包算进了第 %d 跳: %+v", i, hop.TTL, hop)
+			}
+		}
+	}
+}
+
+// TestMTRClassifyUDPEchoReplyByCookie 覆盖非特权（udp）路径：内核改写 echo ID，
+// 只能靠 seq + 载荷 cookie 确认归属；载荷不匹配必须丢弃。
+func TestMTRClassifyUDPEchoReplyByCookie(t *testing.T) {
+	payload := []byte("0123456789abcdefghijklmnopqrstuv")
+	classifier := newMTRClassifier(10, 3, 0x2a2a, payload)
+	classifier.udp = true
+
+	// 内核分配的 ID 与 runID 不同也应收下（只校验 seq + 载荷 + 来源）。
+	event, ok := classifier.classify(mtrEchoReplyPacket(t, 0x7777, mtrSeq(10, 0, 2), payload), classifier.target)
+	if !ok || !event.reached || event.ttl != 2 {
+		t.Fatalf("非特权回包应凭 cookie 归属: ok=%v event=%+v", ok, event)
+	}
+	foreign := append([]byte(nil), payload...)
+	foreign[3] ^= 0xff
+	if _, ok := classifier.classify(mtrEchoReplyPacket(t, 0x7777, mtrSeq(10, 0, 2), foreign), classifier.target); ok {
+		t.Fatal("非特权路径也必须按载荷 cookie 拒绝别人的回包")
+	}
+}
+
+// TestMTRClassifyTimeExceededQuotedPayload 覆盖 Time Exceeded 引用长度两种情形：
+// 引用带上载荷时做 cookie 校验，只引用 8 字节头时降级为 ID 校验。
+func TestMTRClassifyTimeExceededQuotedPayload(t *testing.T) {
+	payload := []byte("0123456789abcdefghijklmnopqrstuv")
+	router := net.ParseIP("10.0.0.7")
+	classifier := newMTRClassifier(10, 3, 0x2a2a, payload)
+
+	if _, ok := classifier.classify(
+		mtrTimeExceededPacketWithPayload(t, 0x2a2a, mtrSeq(10, 0, 1), classifier.target, payload, true), router); !ok {
+		t.Fatal("引用载荷匹配的 Time Exceeded 应被接受")
+	}
+	foreign := append([]byte(nil), payload...)
+	foreign[0] ^= 0xff
+	if _, ok := classifier.classify(
+		mtrTimeExceededPacketWithPayload(t, 0x2a2a, mtrSeq(10, 0, 1), classifier.target, foreign, true), router); ok {
+		t.Fatal("引用载荷不匹配的 Time Exceeded 必须丢弃（同机其它 mtr 的串包）")
+	}
+	// 只引用 8 字节头：载荷无从校验，退回 ID 校验后接受。
+	if _, ok := classifier.classify(
+		mtrTimeExceededPacketWithPayload(t, 0x2a2a, mtrSeq(10, 0, 1), classifier.target, payload, false), router); !ok {
+		t.Fatal("只引用 echo 头时应降级为 ID 校验并接受")
+	}
+
+	// 非特权 socket：ID 由内核改写不可校验，引用带载荷时仍要用 cookie 兜住。
+	udpClassifier := newMTRClassifier(10, 3, 0x2a2a, payload)
+	udpClassifier.udp = true
+	if _, ok := udpClassifier.classify(
+		mtrTimeExceededPacketWithPayload(t, 0x7777, mtrSeq(10, 0, 1), udpClassifier.target, payload, true), router); !ok {
+		t.Fatal("非特权路径引用载荷匹配时应接受")
+	}
+	if _, ok := udpClassifier.classify(
+		mtrTimeExceededPacketWithPayload(t, 0x7777, mtrSeq(10, 0, 1), udpClassifier.target, foreign, true), router); ok {
+		t.Fatal("非特权路径引用载荷不匹配时必须丢弃")
+	}
+}
+
+// TestMTRClassifyIPv6 覆盖 ICMPv6 的 Time Exceeded 与 echo reply 归属。
+func TestMTRClassifyIPv6(t *testing.T) {
+	payload := []byte("0123456789abcdefghijklmnopqrstuv")
+	target := net.ParseIP("2001:4860:4860::8888")
+	classifier := mtrClassifier{
+		params:  mtrParams{rounds: 3, interval: time.Second, maxTTL: 10},
+		target:  target,
+		runID:   0x2a2a,
+		isV6:    true,
+		payload: payload,
+	}
+	router := net.ParseIP("2001:db8::ff")
+
+	event, ok := classifier.classify(mtrTimeExceededV6Packet(t, 0x2a2a, mtrSeq(10, 1, 4), target, payload, false), router)
+	if !ok || event.reached || event.ttl != 4 || event.round != 1 || !event.from.Equal(router) {
+		t.Fatalf("ICMPv6 Time Exceeded 归属异常: ok=%v event=%+v", ok, event)
+	}
+	// 引用带载荷：cookie 必须匹配。
+	if _, ok := classifier.classify(mtrTimeExceededV6Packet(t, 0x2a2a, mtrSeq(10, 1, 4), target, payload, true), router); !ok {
+		t.Fatal("ICMPv6 引用载荷匹配时应接受")
+	}
+	foreign := append([]byte(nil), payload...)
+	foreign[0] ^= 0xff
+	if _, ok := classifier.classify(mtrTimeExceededV6Packet(t, 0x2a2a, mtrSeq(10, 1, 4), target, foreign, true), router); ok {
+		t.Fatal("ICMPv6 引用载荷不匹配时必须丢弃")
+	}
+	// 内嵌目标不是本次目标。
+	otherTarget := net.ParseIP("2001:4860:4860::8844")
+	if _, ok := classifier.classify(mtrTimeExceededV6Packet(t, 0x2a2a, mtrSeq(10, 1, 4), otherTarget, payload, false), router); ok {
+		t.Fatal("内嵌目标不匹配的 ICMPv6 Time Exceeded 必须丢弃")
+	}
+	// 非 ICMPv6 的原始报文（例如 IPv6 扩展头场景）按不可识别丢弃。
+	broken := mtrTimeExceededV6Packet(t, 0x2a2a, mtrSeq(10, 1, 4), target, payload, false)
+	broken[8+6] = 17 // 把内嵌 IPv6 的 Next Header 改成 UDP
+	if _, ok := classifier.classify(broken, router); ok {
+		t.Fatal("内嵌 Next Header 不是 ICMPv6 时应丢弃")
+	}
+
+	// 目标回包：IPv6 echo reply 必须能到达，IPv4 回包不能混入。
+	if _, ok := classifier.classify(mtrEchoReplyPacket(t, 0x2a2a, mtrSeq(10, 0, 1), payload), target); ok {
+		t.Fatal("IPv6 路径不应接受 IPv4 回包")
+	}
+	event, ok = classifier.classify(mtrEchoReplyV6Packet(t, 0x2a2a, mtrSeq(10, 0, 1), payload), target)
+	if !ok || !event.reached || event.ttl != 1 {
+		t.Fatalf("ICMPv6 目标回包归属异常: ok=%v event=%+v", ok, event)
 	}
 }
