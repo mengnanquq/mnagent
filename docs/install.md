@@ -1,6 +1,6 @@
 # 安装探针
 
-在 Telegram 中发送 `/host add <节点名>` 即可自动生成已预填参数的一键安装命令：
+在 Telegram 中发送 `/host add <节点名>` 即可自动生成已预填参数的一键安装命令；令牌只显示一次，遗失时用 `/host rotate <名称>` 轮换（在线轮换无需重启服务）：
 
 ## Linux / OpenWrt / macOS
 ```sh
