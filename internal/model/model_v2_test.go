@@ -44,7 +44,8 @@ func TestJobV2OptionsJSON(t *testing.T) {
 	}
 	if job.HTTP == nil || job.HTTP.Method != "POST" || job.HTTP.Headers["Accept"] != "*/*" ||
 		job.HTTP.Cookie != "a=b" || job.HTTP.DNSServer != "1.1.1.1:53" || !job.HTTP.Insecure ||
-		!job.HTTP.FollowRedirect || job.HTTP.MaxRedirects != 5 || job.HTTP.DownloadBytes != 1024 ||
+		job.HTTP.FollowRedirect == nil || !*job.HTTP.FollowRedirect || job.HTTP.MaxRedirects != 5 ||
+		job.HTTP.DownloadBytes != 1024 ||
 		!job.HTTP.IncludeHeaders || len(job.HTTP.ExpectStatus) != 2 || job.HTTP.ExpectStatus[1] != 204 {
 		t.Fatalf("http 参数解析异常: %+v", job.HTTP)
 	}
@@ -65,6 +66,36 @@ func TestJobV2OptionsJSON(t *testing.T) {
 	}
 	if again.DNS == nil || again.DNS.Server != "8.8.8.8:53" || again.MTR == nil || again.MTR.Protocol != "icmp" {
 		t.Fatalf("往返后 v2 字段丢失: %+v", again)
+	}
+}
+
+// TestJobHTTPFollowRedirectTriState 守护 http.follow_redirect 的三态语义：
+// 没下发（nil）= 默认跟随跳转；显式 false = 不跟随。
+// 用 bool + omitempty 时 false 与「未下发」在 JSON 上不可区分，探针无从判断，
+// 因此契约用指针表示。
+func TestJobHTTPFollowRedirectTriState(t *testing.T) {
+	var absent HTTPOptions
+	if err := json.Unmarshal([]byte(`{}`), &absent); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if absent.FollowRedirect != nil {
+		t.Fatalf("未下发时应为 nil（默认跟随），实际 %v", *absent.FollowRedirect)
+	}
+
+	disabled := false
+	var off HTTPOptions
+	if err := json.Unmarshal([]byte(`{"follow_redirect":false}`), &off); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if off.FollowRedirect == nil || *off.FollowRedirect {
+		t.Fatalf("显式 false 应保留指针语义，实际 %+v", off.FollowRedirect)
+	}
+	raw, err := json.Marshal(HTTPOptions{FollowRedirect: &disabled})
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	if string(raw) != `{"follow_redirect":false}` {
+		t.Fatalf("显式 false 必须能表达出来，实际 %s", raw)
 	}
 }
 

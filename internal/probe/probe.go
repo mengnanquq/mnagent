@@ -250,6 +250,12 @@ func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, e
 		report, err := TCPingProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
 	case KindHTTP:
+		// 只在确实需要 v2 能力时走新路径：只下发空 http 对象（或全部参数都是默认值）
+		// 的新服务端仍然拿到 v1 结果（键集合/语义与旧版一致），避免老服务端解析新结构失败。
+		if httpProbeUsesV2(job) {
+			report, err := HTTPProbeV2(ctx, job, allowPrivate)
+			return marshalProbe(report, err)
+		}
 		report, err := HTTPProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
 	case KindDNS:
@@ -282,6 +288,8 @@ func summarizeProbe(report any) string {
 			r.Kind, r.Target, r.Recv, r.Sent, r.AvgMs, r.Loss)
 	case HTTPReport:
 		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms", r.URL, r.Status, r.TotalMs)
+	case HTTPReportV2:
+		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms，下载 %d 字节", r.URL, r.Status, r.Timings.Total, r.Download.Bytes)
 	case DNSReport:
 		return fmt.Sprintf("dns %s %s：%d 条记录", r.Host, r.Type, len(r.Records))
 	default:
@@ -808,8 +816,14 @@ func (t *httpPhaseTimings) snapshot() (dnsMs, connMs, tlsMs, ttfbMs float64, rem
 	return t.dnsMs, t.connMs, t.tlsMs, t.ttfbMs, t.remoteAddr
 }
 
-// httpProbe 发起一次 HTTP(S) 请求并分阶段计时。
+// HTTPProbe 发起一次 HTTP(S) 请求并分阶段计时（v1 路径，结果 JSON 保持不变）。
+//
+// 任务确实需要 v2 能力时（见 httpProbeUsesV2）必须由 RunProbe 路由到 HTTPProbeV2：
+// 这里直接报错而不是静默忽略参数，避免出现「参数被丢弃、结果看起来成功」的语义错误。
 func HTTPProbe(ctx context.Context, job model.Job, allowPrivate bool) (HTTPReport, error) {
+	if httpOptionsRequireV2(job.HTTP) {
+		return HTTPReport{}, errors.New("http 任务带 v2 参数，应走 HTTPProbeV2")
+	}
 	parsed, err := parseHTTPProbeURL(job.Target)
 	if err != nil {
 		return HTTPReport{}, err
@@ -851,6 +865,49 @@ func HTTPProbe(ctx context.Context, job model.Job, allowPrivate bool) (HTTPRepor
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, httpMaxBodyBytes))
 	return buildHTTPReport(report, resp, body, timings, redirects, start), nil
+}
+
+// httpOptionsRequireV2 判断 HTTP 参数是否真的需要 v2 能力。
+//
+// 口径与服务端（mengnanbot 的 RequiredFeatures/httpOptionsRequireV2）完全一致：
+// 只有超出老探针能力的参数才算——method 非 GET（空与 GET 都是老的默认行为）、
+// headers/cookie/dns_server 非空、insecure、follow_redirect 显式 false、
+// max_redirects/download_bytes 被设置、include_headers、expect_status 非空。
+// 只下发空 http 对象（或全是默认值）时返回 false，让这类任务继续走 v1。
+func httpOptionsRequireV2(opts *model.HTTPOptions) bool {
+	if opts == nil {
+		return false
+	}
+	method := strings.ToUpper(strings.TrimSpace(opts.Method))
+	if method != "" && method != http.MethodGet {
+		return true
+	}
+	return len(opts.Headers) > 0 ||
+		strings.TrimSpace(opts.Cookie) != "" ||
+		strings.TrimSpace(opts.DNSServer) != "" ||
+		opts.Insecure ||
+		(opts.FollowRedirect != nil && !*opts.FollowRedirect) ||
+		opts.MaxRedirects > 0 ||
+		opts.DownloadBytes > 0 ||
+		opts.IncludeHeaders ||
+		len(opts.ExpectStatus) > 0
+}
+
+// httpProbeUsesV2 决定 RunProbe 对 HTTP 任务走 v1 还是 v2：
+// 参数确实需要 v2，或服务端显式声明了 probe.http.v2 特性时走 v2。
+func httpProbeUsesV2(job model.Job) bool {
+	if job.HTTP == nil {
+		return false
+	}
+	if httpOptionsRequireV2(job.HTTP) {
+		return true
+	}
+	for _, name := range job.Features {
+		if strings.TrimSpace(name) == FeatureHTTPv2 {
+			return true
+		}
+	}
+	return false
 }
 
 // parseHTTPProbeURL 校验并解析 http(s) 目标。
