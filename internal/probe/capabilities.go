@@ -20,7 +20,7 @@ const (
 	// FeatureHTTPv2：可指定 method/headers/cookie/dns_server/insecure/跳转控制/
 	// 下载字节/全量响应头，并输出阶段互斥计时。
 	FeatureHTTPv2 = "probe.http.v2"
-	// FeatureMTRv1 已定义契约但探针侧尚未实现（C1），实现完成前不得加入 capabilities。
+	// FeatureMTRv1：MTR（ICMP 逐跳统计）。
 	FeatureMTRv1 = "probe.mtr.v1"
 )
 
@@ -28,13 +28,18 @@ const (
 //
 // 只有真正实现且测试覆盖的能力才能出现在这里：一旦上报，服务端就会把对应 v2
 // 参数下发给该探针，漏做或半成品会导致「静默按默认参数执行」的错误结果。
-// probe.dns.v2 / probe.ping.v2 / probe.http.v2 在本分支（feat/boce-*）内实现，
-// 只有实现并测试通过的版本才会发版；probe.mtr.v1 尚未实现，因此在实现完成前
-// 绝不能出现在这里。
-var capabilities = []string{
-	FeatureDNSv2,
-	FeaturePingv2,
-	FeatureHTTPv2,
+// probe.dns.v2 / probe.ping.v2 / probe.http.v2 在本分支（feat/boce-*）内实现；
+// probe.mtr.v1 还多一层限制：只有平台实现且本机能创建 ICMP 套接字时才上报
+// （启动时探测一次），否则服务端会下发跑不起来或结果失真的 mtr 任务。
+var capabilities = buildCapabilities()
+
+// buildCapabilities 按「已实现 + 本机可用」计算上报列表，顺序固定。
+func buildCapabilities() []string {
+	feats := []string{FeatureDNSv2, FeaturePingv2, FeatureHTTPv2}
+	if MTRSupported() {
+		feats = append(feats, FeatureMTRv1)
+	}
+	return feats
 }
 
 // Capabilities 返回本探针已实现的能力列表（只读副本，调用方可随意修改）。
@@ -62,6 +67,9 @@ func JobFeatures(job model.Job) []string {
 	}
 	if supportsFeature(FeaturePingv2) && ProbeKind(job) == KindPing {
 		feats = append(feats, FeaturePingv2)
+	}
+	if supportsFeature(FeatureMTRv1) && ProbeKind(job) == KindMTR {
+		feats = append(feats, FeatureMTRv1)
 	}
 	if ProbeKind(job) == KindHTTP && supportsFeature(FeatureHTTPv2) && httpProbeUsesV2(job) {
 		feats = append(feats, FeatureHTTPv2)

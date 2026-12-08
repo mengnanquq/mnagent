@@ -36,6 +36,7 @@ const (
 	KindTCPing = "tcping"
 	KindHTTP   = "http"
 	KindDNS    = "dns"
+	KindMTR    = "mtr" // ICMP 逐跳统计（v1 只有 ICMP 模式）
 )
 
 // 探针默认参数与上限。
@@ -143,7 +144,7 @@ func ProbeKind(job model.Job) string {
 // isProbeKind 判断是否为进程内探针（非 nexttrace）。
 func IsProbeKind(kind string) bool {
 	switch kind {
-	case KindPing, KindTCPing, KindHTTP, KindDNS:
+	case KindPing, KindTCPing, KindHTTP, KindDNS, KindMTR:
 		return true
 	default:
 		return false
@@ -241,7 +242,21 @@ func isZeroIPBytes(b []byte) bool {
 
 // runProbe 执行一次进程内探针。这些探针不依赖任何外部二进制，
 // 因此 OpenWrt 等精简系统上也能直接用。
+//
+// 服务端任务路径：MTR 要求原始 ICMP 套接字（probe.mtr.v1 只在原始套接字可用时上报），
+// 不可用时直接报错，不会静默降级成「只有目标跳」的结果。
 func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, error) {
+	return runProbe(ctx, job, allowPrivate, false)
+}
+
+// RunProbeLocal 执行一次本地 CLI 探针：仅 MTR 与 RunProbe 不同——原始套接字不可用时
+// 允许降级到非特权 ICMP（中间跳不可见，只有目标跳有延迟），供本机排障验证。
+// 服务端下发的任务一律走 RunProbe，不得使用本函数。
+func RunProbeLocal(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, error) {
+	return runProbe(ctx, job, allowPrivate, true)
+}
+
+func runProbe(ctx context.Context, job model.Job, allowPrivate, allowMTRFallback bool) (Outcome, error) {
 	switch ProbeKind(job) {
 	case KindPing:
 		report, err := PingProbe(ctx, job, allowPrivate)
@@ -260,6 +275,9 @@ func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, e
 		return marshalProbe(report, err)
 	case KindDNS:
 		report, err := DNSProbe(ctx, job, allowPrivate)
+		return marshalProbe(report, err)
+	case KindMTR:
+		report, err := mtrProbe(ctx, job, allowPrivate, allowMTRFallback)
 		return marshalProbe(report, err)
 	default:
 		return Outcome{}, fmt.Errorf("未知探针类型：%s", job.Kind)
@@ -292,6 +310,12 @@ func summarizeProbe(report any) string {
 		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms，下载 %d 字节", r.URL, r.Status, r.Timings.Total, r.Download.Bytes)
 	case DNSReport:
 		return fmt.Sprintf("dns %s %s：%d 条记录", r.Host, r.Type, len(r.Records))
+	case MTRReport:
+		reached := "未到达目标"
+		if r.Reached {
+			reached = "已到达目标"
+		}
+		return fmt.Sprintf("mtr %s：%d 轮 / %d 跳，%s", r.Target, r.Rounds, len(r.Hops), reached)
 	default:
 		return ""
 	}

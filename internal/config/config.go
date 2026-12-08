@@ -229,7 +229,7 @@ func ParseConfig(args []string, version string) (*Config, error) {
 		diagJob      = fs.String("diag-job", "", "本地直接执行一次测速任务并输出调试信息后退出")
 		runDiag      = fs.Bool("diag", false, "执行本地环境与系统依赖健康自检并输出诊断看板后退出")
 		probeTarget  = fs.String("probe-target", "", "本地直接执行一次探针网络测试的目标（域名或 IP）")
-		probeKind    = fs.String("probe-kind", "ping", "本地探针类型：ping / tcping / trace / http / dns")
+		probeKind    = fs.String("probe-kind", "ping", "本地探针类型：ping / tcping / trace / http / dns / mtr")
 		allowPrivate = fs.Bool("allow-private-probes", false, "允许探测/测速私网与链路本地地址（默认禁止，防范 SSRF/云元数据盗取）；只跳过地址段判定，节点协议白名单、payload 结构、禁止字段与 server 钉死等安全闸门仍照常执行")
 		allowDown    = fs.Bool("allow-remote-downgrade", false, "允许服务端远程下发降级到旧版本（默认只接受更高版本；本地 -apply-update 不受限）")
 		allowHTTP    = fs.Bool("allow-insecure-http", false, "允许 -bot 使用明文 HTTP 连接公网地址（默认仅允许回环/内网，明文传输令牌有被窃听风险）")

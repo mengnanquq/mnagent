@@ -20,6 +20,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | **`tcping`** | 进程内原生 TCP | 端口握手延迟、丢包率、抖动与标准差，支持自动拆分目标端口与 IPv6 |
 | **`http`** | 进程内原生 HTTP(S) | 状态码、TLS 协议与证书有效期、DNS/建连/TLS/TTFB 分段耗时与标头采集；v2：自定义 method/请求头/Cookie/DNS 服务器、跳转控制、下载字节与速率、全量响应头、阶段互斥计时 |
 | **`dns`** | 进程内原生解析 | A/AAAA/CNAME/MX/NS/TXT/PTR 解析结果与总耗时；可指定 DNS 服务器（支持 ANY、TTL 与结构化记录） |
+| **`mtr`** | 进程内原生 ICMP | 逐跳统计（多轮）：每跳 sent/recv/丢包率/最近/平均/最好/最差/标准差，跳 IP 与 ECMP 备用地址；目标回包后不再往更高 TTL 探测；v1 仅 ICMP |
 | **`miaospeed`** | 调用 `miaospeed` | 代理节点测速，支持 12 大流媒体/AI 解锁判定与逐节点流式进度推流 |
 
 ---
@@ -33,6 +34,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | `probe.dns.v2` | 指定 DNS 服务器、ANY 查询、结构化记录（`type/name/value/ttl/priority`） |
 | `probe.ping.v2` | 逐包明细（`seq/rtt_ms/ttl`）与标准差（`stddev_ms`） |
 | `probe.http.v2` | `method`/`headers`/`cookie`/`dns_server`/`insecure`/跳转控制/`download_bytes`/全量响应头，以及阶段互斥计时（`phases_exclusive`，按 HTTP/1.1 测量） |
+| `probe.mtr.v1` | MTR 逐跳统计（`kind=mtr`，v1 仅 ICMP）；**只有平台实现且本机原始 ICMP 套接字可用时才上报**（非特权 ICMP 不算），否则服务端不下发 |
 
 `-diag` 与启动日志都会打印当前二进制上报的能力列表。
 
@@ -76,6 +78,81 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 **升级顺序**：新探针（本版）会产出 v2 结构，需要配套的新服务端才能完整解析与展示。**先升级服务端、再升级探针**：服务端按能力协商（`probe.http.v2`）决定是否下发 v2 参数，老服务端既不下发 v2 参数、新探针也不会误走 v2（空参数继续走旧结构），因此顺序错了也不会解析失败，但新探针的 v2 能力要等服务端升级后才用得上。
 
 ---
+
+### 🧭 MTR 逐跳统计（`kind=mtr`）
+
+多轮逐 TTL 探测：第 1..`max_ttl` 跳各发一个 ICMP echo，中间路由器回 **Time Exceeded**、目标回 **Echo Reply**，按跳聚合 sent/recv/丢包与延迟统计（v1 只做 ICMP，TCP/UDP 模式不在本期范围）。
+
+| 参数 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `rounds` | `10` | 轮数，夹取到 1–30 |
+| `interval_ms` | `1000` | **每轮时间窗**：该轮全部 TTL 探测发出后等待回包的时长，夹取到 200–2000ms（生效下限 500ms；整轮都回包时提前进入下一轮） |
+| `max_ttl` | `30` | 最大跳数，夹取到 1–64 |
+| `protocol` | `icmp` | 只接受空串或 `icmp`（大小写不敏感）；其它取值（`tcp`/`udp`/…）**直接报错**，不会静默按 ICMP 执行 |
+
+**整体时长**约 `rounds × min(interval_ms, 剩余任务时间)`，始终受任务超时约束，任务取消即立刻停止（已发出的探测照实计数，未发出的不计为丢包；取消发生在发包阶段、`send` 因套接字被关闭而失败时，同样返回已聚合的部分结果而不是错误）。因此 `rounds` 回传的是**实际执行轮数**，可能小于请求值。
+
+**发包节奏**：同一轮的各 TTL 探测连续发出，相邻两包间隔约 **2ms**（`mtrSendPacing`），把突发铺开以降低对沿途设备与本机 ICMP 限速的瞬时压力；这段间隔从该轮时间窗里扣除，因此总时长不变。
+
+**权限与 Socket 选择**：MTR 的价值全在 Time Exceeded，而 Linux 的非特权 ICMP（`udp4`/`udp6` "ping" socket）只会把 Echo Reply 交付用户态（时间超时报文进内核错误队列，`x/net/icmp` 读不到）。因此**原始套接字（需要 `CAP_NET_RAW` / root）是完整能力的唯一实现**，非特权 socket 只保留给本地 CLI 诊断：
+
+- **服务端任务（严格）**：任务到达时若原始套接字创建失败，直接返回明确中文错误（提示 `CAP_NET_RAW` / root 与 `mnagent -diag`），**绝不静默降级**——降级后中间跳恒为丢包，却仍声称是完整的逐跳结果。这类探针也不会被选中，因为 `probe.mtr.v1` 只在原始套接字可用时上报。
+- **本地 CLI（允许降级）**：`mnagent -probe-target 8.8.8.8 -probe-kind mtr` 在无原始套接字权限时以非特权模式运行，并在标题下打印「本机无原始 ICMP 套接字权限：以非特权模式运行，中间跳不可见（仅目标跳可测）」，结果会如实体现为中间跳 `loss_pct=100`、仅目标跳有延迟。
+- 两种套接字都创建失败时同样给出明确文案（提示 `CAP_NET_RAW` 或 `net.ipv4.ping_group_range`，并建议 `mnagent -diag` 检查）。
+
+`-diag` 的「MTR 逐跳」一行区分三态：🟢 原始套接字正常（已上报 `probe.mtr.v1`）、🟡 仅目标跳可见（无原始套接字权限，不上报能力，仅本地 CLI 可降级）、⚪️ 不可用（平台或权限都不支持）。
+
+**平台支持矩阵**：
+
+| 平台 | 支持情况 | 上报 `probe.mtr.v1` | 说明 |
+| :--- | :--- | :--- | :--- |
+| Linux | ✅ 完整 | 原始 ICMP 套接字可用时 | 安装脚本生成的 systemd 单元带 `AmbientCapabilities=CAP_NET_RAW`，正常安装即满足；无该权限时不上报，服务端不下发，本地 CLI 仍可降级验证（仅目标跳） |
+| macOS | ✅ 完整（推断） | 原始 ICMP 套接字可用时 | 同一套原始套接字代码；`x/net/icmp` 在该平台自动剥掉 IP 头（`IP_STRIPHDR`），解析口径与 Linux 一致 |
+| Windows | ❌ 暂不支持 | ❌ 从不上报 | 返回「当前平台暂不支持 MTR」 |
+| 其它 | ❌ 暂不支持 | ❌ 从不上报 | 同上 |
+
+**能力上报与完整能力一致**：启动时只探测**原始** ICMP 套接字能否创建（平台还需在支持列表内），可用才上报 `probe.mtr.v1`；非特权 ICMP 可用但原始套接字不可用时**不上报**（否则服务端会下发只产出「只有目标跳」的任务）。
+
+**SSRF 与安全**：与 ping/trace 同口径——目标先解析为 IP，再按私网/回环/链路本地/CGNAT/云元数据段拦截（`-allow-private-probes` 可放行）；所有探测都发往这个已校验的 IP，跳 IP 只来自 ICMP 报文的来源地址。
+
+**噪声过滤**：每个探测的序号编码「轮次 + TTL」（`seq = round*max_ttl + ttl`），因此乱序回包精确归属、**迟到包**（上一轮 seq）与**重复回包**（同一轮同一跳）都被丢弃，不会虚增 recv；原始套接字会读到全机 ICMP，回包还要过「目标 IP + 随机 echo ID + 载荷 cookie」三重校验，Time Exceeded 再校验内嵌原始报文的目标地址、内嵌类型（echo request）与内嵌 ID（引用长度足够时还会比对内嵌 echo 载荷 cookie；只引用 8 字节 ICMP 头时降级为 ID 校验）。目标在 ttl=X 回包后，本轮越过 X 的探测（它们同样到达目标）与后续轮次的更高 TTL 一律不再计入。
+
+**并发隔离**：echo ID 由进程内分配器统一分配（随机起点 + 原子计数器 + 占用登记，结束时释放），轻任务并发（8）下各 MTR 任务的 ID 互不重复；即使 ID 空间只有 16 位、或走非特权路径（内核会改写 ID，只能靠载荷 cookie 区分），也不会出现两个任务互相串包。
+
+**结果字段**（snake_case，`kind=mtr`）：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `kind` | string | 恒为 `mtr` |
+| `target` | string | 任务下发的目标原文 |
+| `resolved_ip` | string | 实际探测的 IP |
+| `protocol` | string | 恒为 `icmp` |
+| `rounds` | int | **实际执行**轮数（受任务超时约束） |
+| `max_ttl` | int | 请求的最大跳数（目标提前到达时 `hops` 会更短） |
+| `reached` | bool | 是否收到目标自己的 Echo Reply |
+| `hops` | array | 逐跳统计，按 `ttl` 升序；从未发出探测的跳不出现 |
+| `hops[].ttl` | int | 跳数（1 起） |
+| `hops[].ip` | string | 该跳出现次数最多的来源地址；**无响应时为 `""`** |
+| `hops[].alt_ips` | string[] | 同跳其它来源地址（ECMP/多路径），仅在存在时出现，按地址排序 |
+| `hops[].sent` | int | 该跳实际发出的探测次数（≤ `rounds`） |
+| `hops[].recv` | int | 该跳实际收到的回包次数（每轮最多计 1 次） |
+| `hops[].loss_pct` | float | 丢包率百分比，保留 2 位小数 |
+| `hops[].last_ms` | float | 最近一次成功回包的 RTT（毫秒，保留 3 位）；无响应为 `0` |
+| `hops[].avg_ms` | float | 平均 RTT（毫秒） |
+| `hops[].best_ms` | float | 最小 RTT（毫秒） |
+| `hops[].worst_ms` | float | 最大 RTT（毫秒） |
+| `hops[].stddev_ms` | float | RTT 总体标准差（÷n，与 ping 口径一致） |
+
+无响应跳固定为 `ip=""`、`recv=0`、`loss_pct=100`，其余毫秒字段为 `0`。
+
+本地可直接验证（有权限时）：
+
+```sh
+mnagent -probe-target 8.8.8.8 -probe-kind mtr
+```
+
+---
+
 
 ## 🚀 快速安装
 
@@ -173,6 +250,7 @@ mnagent -probe-target 1.1.1.1 -probe-kind ping          # ICMP Ping
 mnagent -probe-target 1.1.1.1:443 -probe-kind tcping      # TCPing
 mnagent -probe-target https://cloudflare.com -probe-kind http # HTTP 阶段耗时
 mnagent -probe-target google.com -probe-kind dns          # DNS 查询
+mnagent -probe-target 8.8.8.8 -probe-kind mtr             # MTR 逐跳统计
 mnagent -probe-target 8.8.8.8 -probe-kind trace           # NextTrace 追踪
 
 # 3. 检查与执行自更新

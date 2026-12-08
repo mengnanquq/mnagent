@@ -83,6 +83,16 @@ func handleDiagCLI(cfg *config.Config, log *slog.Logger) error {
 			fmt.Printf("  • ICMP 套接字: 🔴 套接字创建失败: %v\n", rawErr)
 		}
 	}
+	// MTR 需要读到 Time Exceeded：原始套接字可用时才是完整能力，
+	// 非特权 ping socket 只能拿到目标的 Echo Reply（中间跳恒为丢包）。
+	if probe.MTRSupported() {
+		fmt.Println("  • MTR 逐跳:   🟢 可用 (原始 ICMP 套接字正常，已上报 probe.mtr.v1)")
+	} else if probe.MTRFallbackAvailable() {
+		fmt.Println("  • MTR 逐跳:   🟡 仅目标跳可见 (无原始套接字权限，中间跳收不到 Time Exceeded；" +
+			"不上报 probe.mtr.v1，仅本地 -probe-kind mtr 可降级运行)")
+	} else {
+		fmt.Println("  • MTR 逐跳:   ⚪️ 不可用 (平台或权限不支持，不上报 probe.mtr.v1)")
+	}
 
 	// 5. IPv6 双栈与系统 DNS 解析
 	fmt.Println("----------------------------------------------------------------")
@@ -217,10 +227,10 @@ func normalizeLocalProbeKind(kind string) string {
 // validateLocalProbeKind 校验本地探针类型，避免把拼写错误静默当成 trace 执行。
 func validateLocalProbeKind(kind string) error {
 	switch kind {
-	case "ping", "tcping", "trace", "http", "dns":
+	case "ping", "tcping", "trace", "http", "dns", "mtr":
 		return nil
 	default:
-		return fmt.Errorf("不支持的 -probe-kind：%q（可选：ping / tcping / trace / http / dns）", kind)
+		return fmt.Errorf("不支持的 -probe-kind：%q（可选：ping / tcping / trace / http / dns / mtr）", kind)
 	}
 }
 
@@ -260,6 +270,9 @@ func buildLocalProbeJob(cfg *config.Config) (model.Job, error) {
 // handleProbeCLI 本地执行探针任务，直接在终端打印结构化诊断结果。
 func handleProbeCLI(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	rnr := runner.NewRunnerFull(cfg.Binary, cfg.MiaospeedBinary, cfg.GHProxy, cfg.AllowPrivateProbes, log)
+	// 本地命令行允许 MTR 降级（服务端任务不允许）：本机没有原始套接字权限时
+	// 仍能验证目标连通性，只是中间跳不可见。下面会给出一行明确提示。
+	rnr.SetMTRFallback(true)
 	job, err := buildLocalProbeJob(cfg)
 	if err != nil {
 		return err
@@ -267,6 +280,17 @@ func handleProbeCLI(ctx context.Context, cfg *config.Config, log *slog.Logger) e
 
 	fmt.Println("================================================================")
 	fmt.Printf("  ⚡ mnagent 本地网络探针执行: [%s] -> %s\n", strings.ToUpper(job.Kind), job.Target)
+	// MTR 的降级提示要区分原因：平台没实现、没有原始套接字权限（可降级）、
+	// 连非特权 ICMP 都不可用（本次会直接报错）。
+	switch {
+	case job.Kind != "mtr" || probe.MTRSupported():
+	case !probe.MTRPlatformSupported():
+		fmt.Printf("  ⚠️ %s 暂不支持 MTR（v1 仅 Linux/macOS 实现），本次执行会直接返回该错误\n", runtime.GOOS)
+	case probe.MTRFallbackAvailable():
+		fmt.Println("  ⚠️ 本机无原始 ICMP 套接字权限（缺 CAP_NET_RAW/root）：以非特权模式运行，中间跳不可见（仅目标跳可测）")
+	default:
+		fmt.Println("  ⚠️ 本机无法创建 ICMP 套接字（原始套接字需要 CAP_NET_RAW/root，非特权 ICMP 需要 net.ipv4.ping_group_range）：本次执行会直接报错")
+	}
 	fmt.Println("================================================================")
 
 	res := rnr.Run(ctx, job)
