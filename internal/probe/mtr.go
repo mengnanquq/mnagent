@@ -564,7 +564,7 @@ func runMTR(ctx context.Context, report MTRReport, params mtrParams, conn mtrCon
 			}
 			if err := conn.send(ttl, mtrSeq(params.maxTTL, round, ttl), payload); err != nil {
 				// 取消/超时会关闭套接字，正在阻塞的 send 会因此失败：这属于正常终止，
-				// 已发出的探测照实计数、未发出的不算丢包（与 README 口径一致）。
+				// 已发出的探测照实计数、未发出的不算丢包（与 docs/capabilities-v2.md 口径一致）。
 				// 只有 ctx 仍有效时才是真正的套接字错误。
 				if ctx.Err() == nil {
 					return report, fmt.Errorf("发送 MTR 探测失败：%w", err)
