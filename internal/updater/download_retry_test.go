@@ -338,3 +338,49 @@ func TestDownloadRetryStopsOnContextCancel(t *testing.T) {
 		t.Fatalf("取消后不应继续请求，实际请求 %d 次", got)
 	}
 }
+
+// TestDownloadRetryOnContentRangeTotalMismatch 验证续传响应声明的总长度与实际读到的
+// 字节数不符时视为可重试错误（短读），随后从头重下成功。
+func TestDownloadRetryOnContentRangeTotalMismatch(t *testing.T) {
+	shortenDownloadRetry(t)
+	bin := testBinary()
+	sum := fmt.Sprintf("%x", sha256.Sum256(bin))
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".sha256"):
+			fmt.Fprintf(w, "%s  mnagent_linux_amd64\n", sum)
+		case strings.HasPrefix(r.URL.Path, "/dl/"):
+			switch hits.Add(1) {
+			case 1:
+				dropConnection(t, w, bin, len(bin)/2)
+			case 2:
+				// 声明比实际正文更长的总长度：读到的字节数 < total，应判为短读并重试。
+				start := rangeStart(t, r)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(bin)-1, len(bin)+8))
+				w.Header().Set("Content-Length", strconv.Itoa(len(bin)-start))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(bin[start:])
+			default:
+				w.Header().Set("Content-Length", strconv.Itoa(len(bin)))
+				_, _ = w.Write(bin)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, exe := newRetryTestUpdater(t, srv.URL)
+	if _, err := u.DownloadAndReplace(context.Background(), "v0.1.8"); err != nil {
+		t.Fatalf("短读后应重试并成功：%v", err)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(bin) {
+		t.Fatalf("短读恢复后内容不一致（长度 %d/%d）", len(got), len(bin))
+	}
+}
