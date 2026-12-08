@@ -83,6 +83,13 @@ func handleDiagCLI(cfg *config.Config, log *slog.Logger) error {
 			fmt.Printf("  • ICMP 套接字: 🔴 套接字创建失败: %v\n", rawErr)
 		}
 	}
+	// MTR 需要读到 Time Exceeded：原始套接字可用时才是完整能力，
+	// 非特权 ping socket 只能拿到目标的 Echo Reply（中间跳恒为丢包）。
+	if probe.MTRSupported() {
+		fmt.Println("  • MTR 逐跳:   🟢 可用 (ICMP 逐跳统计，已上报 probe.mtr.v1)")
+	} else {
+		fmt.Println("  • MTR 逐跳:   ⚪️ 不可用 (平台或权限不支持，不上报 probe.mtr.v1)")
+	}
 
 	// 5. IPv6 双栈与系统 DNS 解析
 	fmt.Println("----------------------------------------------------------------")
@@ -217,10 +224,10 @@ func normalizeLocalProbeKind(kind string) string {
 // validateLocalProbeKind 校验本地探针类型，避免把拼写错误静默当成 trace 执行。
 func validateLocalProbeKind(kind string) error {
 	switch kind {
-	case "ping", "tcping", "trace", "http", "dns":
+	case "ping", "tcping", "trace", "http", "dns", "mtr":
 		return nil
 	default:
-		return fmt.Errorf("不支持的 -probe-kind：%q（可选：ping / tcping / trace / http / dns）", kind)
+		return fmt.Errorf("不支持的 -probe-kind：%q（可选：ping / tcping / trace / http / dns / mtr）", kind)
 	}
 }
 
