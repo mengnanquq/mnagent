@@ -32,7 +32,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | :--- | :--- |
 | `probe.dns.v2` | 指定 DNS 服务器、ANY 查询、结构化记录（`type/name/value/ttl/priority`） |
 | `probe.ping.v2` | 逐包明细（`seq/rtt_ms/ttl`）与标准差（`stddev_ms`） |
-| `probe.http.v2` | `method`/`headers`/`cookie`/`dns_server`/`insecure`/跳转控制/`download_bytes`/全量响应头，以及阶段互斥计时（`phases_exclusive`） |
+| `probe.http.v2` | `method`/`headers`/`cookie`/`dns_server`/`insecure`/跳转控制/`download_bytes`/全量响应头，以及阶段互斥计时（`phases_exclusive`，按 HTTP/1.1 测量） |
 
 `-diag` 与启动日志都会打印当前二进制上报的能力列表。
 
@@ -42,7 +42,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 
 **ping v2 说明**：TTL 只在能拿到 IPv4 控制消息时给出（原始套接字 / `CAP_NET_RAW`；Linux 上非特权 `udp4` ping socket 同样可通过 `IP_RECVTTL` 拿到 TTL，不强制要求 root）。拿不到时 `ttl_available=false` 且不报错，属正常降级；IPv6 目标暂不采集 TTL。
 
-**HTTP v2 说明**：`http` 参数为 `null`/缺失时严格走旧路径，结果 JSON 字段与旧版本逐字节一致；只要带 `http` 对象就走 v2 路径，参数含义如下。
+**HTTP v2 说明**：`http` 参数为 `null`/缺失时严格走旧路径，结果 JSON 字段与旧版本逐字节一致。带 `http` 对象时**只有确实需要 v2 能力的任务才走 v2**（判定口径与服务端一致：`method` 非 `GET`、`headers`/`cookie`/`dns_server` 非空、`insecure`、`follow_redirect` 显式 `false`、`max_redirects`/`download_bytes` 被设置、`include_headers`、`expect_status`；或任务的 `features` 显式声明 `probe.http.v2`）——只下发了空 `http` 对象（或全是默认值）的任务仍然拿到旧结构，避免老服务端解析新结果失败。参数含义如下。
 
 | 参数 | 默认 | 说明 |
 | :--- | :--- | :--- |
@@ -52,22 +52,28 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | `dns_server` | 系统解析器 | 必须是 IP 字面量（如 `1.1.1.1:53`），用于解析目标主机；服务器地址与解析结果都要过 SSRF 校验 |
 | `insecure` | `false` | 跳过证书链/主机名校验（仍采集证书信息）；仅用于诊断自签站点 |
 | `follow_redirect` | `true` | 显式 `false` 时不跟随跳转：`status` 保留 3xx、`redirects=0` |
-| `max_redirects` | `5` | 最多跳转次数，夹取到 10 |
+| `max_redirects` | `5` | 最多跳转次数（`0` 视为未设置），夹取到 10；上限为 N 时恰好允许 N 次跳转（共 N+1 个请求），第 N+1 次跳转在发请求之前即被拒绝 |
 | `download_bytes` | 1MB | 下载上限，夹取到 10MB；读够即停并标 `download.truncated=true` |
-| `include_headers` | `false` | 输出全量响应头（`headers[{name,value}]`，`set-cookie` 只保留存在性、值脱敏为 `***`） |
+| `include_headers` | `false` | 输出全量响应头（`headers[{name,value}]`，按名称排序；`set-cookie`、`authorization`、`proxy-authorization`、`www-authenticate`、`x-api-key`、`x-auth-token` 及名称含 `token`/`secret`/`session` 的头只保留存在性、值脱敏为 `***`） |
 | `expect_status` | — | 期望状态码列表；给出时结果带 `status_match` 布尔 |
 
 **请求头限制**：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Upgrade`、`Expect` 不允许覆盖（逐跳头与由传输层决定语义的头），否则直接报错；`Cookie` 请用独立参数 `cookie` 设置。
 
-**阶段互斥计时**：结果里的 `phases_exclusive=true` 表示 `timings` 各段首尾相接、互不重叠，`dns + connect + tls + ttfb + redirect + download == total`（±2ms）。各段口径：`dns` 请求开始→首跳解析结束（目标本身是 IP 字面量时为 0），`connect` 解析结束→TCP 建连完成，`tls` 建连完成→握手完成（明文为 0），`ttfb` 建连/握手完成→首个响应字节，`redirect` 首跳首个字节→最终响应首个字节（含所有跳转的解析/建连/握手，无跳转时为 0），`download` 最终响应首个字节→读取结束。
+**阶段互斥计时**：结果里的 `phases_exclusive=true` 表示 `timings` 各段首尾相接、互不重叠，`dns + connect + tls + ttfb + redirect + download == total`（各段先钳位为非负再对齐，总和与 `total` 严格相等；对正常时钟误差不超过 ±2ms）。各段口径：`dns` 请求开始→首跳解析结束（目标本身是 IP 字面量时为 0），`connect` 解析结束→TCP 建连完成，`tls` 建连完成→握手完成（明文为 0），`ttfb` 建连/握手完成→首个响应字节，`redirect` 首跳首个字节→最终响应首个字节（含所有跳转的解析/建连/握手，无跳转时为 0），`download` 最终响应首个字节→读取结束。
+
+**HTTP 协议**：v2 拨测统一按 **HTTP/1.1** 测量——传输层显式关闭 HTTP/2（`TLSNextProto` 置空 map）并把 ALPN 固定为 `http/1.1`，因此 `protocol` 字段恒为 `HTTP/1.1`（服务器支持 h2 也一样）。原因是 h2 的流控、多路复用与连接复用会让「一次探测 = 一次握手 + 一次响应」的阶段互斥计时失真。旧路径仍按真实协商结果输出 `proto`。
+
+**DNS 解析（`dns_server`）**：查询走与 dns 探针相同的实现（报文身份校验：ID/QR/OpCode/问题段）。目标主机**优先 A 记录**，拿不到再查 AAAA；应答只给 CNAME 时**仅跟随一层**再查一次（不递归展开整条链），因此多级 CNAME 的目标可能解析失败——此时应改用系统解析器（不传 `dns_server`）。查询耗时计入 `timings.dns`，并**占用任务自身超时**：DNS 很慢时会挤占后续建连/下载的可用时间，任务超时即整体失败。
 
 旧路径里 httptrace 与自定义 Dialer 两处都记录 DNS 的隐患在 v2 中已消除：解析耗时只由 Dialer 记录（可走指定的 DNS 服务器），建连耗时也只由 Dialer 对真实目标拨号记录——httptrace 的 `ConnectStart/ConnectDone` 挂在同一个 ctx 上，会被 DNS 查询自身的 UDP 拨号触发，混用会把建连算成 0。
 
 **下载与压缩**：v2 关闭 HTTP 自动 gzip 解压（也不自动发送 `Accept-Encoding`），`download.bytes`/`bps` 反映线上传输字节；需要解压内容时由服务端自行处理。带 `Content-Encoding` 的响应不生成 `body_snippet`（避免乱码），其余情况取正文前 8KB 折叠为 120 字摘要。
 
-**SSRF**：首跳与每一跳跳转目标都要过拦截——URL 里的字面 IP 在发请求前校验，域名在自定义 Dialer 解析后按 IP 校验（因此跳转到解析到私网/云元数据地址的域名同样会被拦）；不允许跳转到非 `http(s)` 协议。禁用环境代理（`HTTP_PROXY`/`HTTPS_PROXY` 不生效）。
+**SSRF 与安全**：首跳与每一跳跳转目标都要过拦截——URL 里的字面 IP 在发请求前校验，域名在自定义 Dialer 解析后按 IP 校验（解析结果里只要有一条私网/云元数据地址就整次拒绝，因此 DNS 重绑定没有可乘之机）；不允许跳转到非 `http(s)` 协议（`https`→`http` 降级允许）；**带用户名/密码的 URL（含重定向目标）一律拒绝**，结果里的 `url`/`final_url` 输出前也会去掉 userinfo。禁用环境代理（`HTTP_PROXY`/`HTTPS_PROXY` 不生效）。响应头上限 256KB，超大响应头直接报错。
 
-**v2 结果字段**（snake_case，新字段只在 v2 路径出现）：`kind`、`url`、`final_url`、`method`、`status`、`status_text`、`status_match`、`server_ip`、`protocol`、`tls`、`tls_version`、`cert_issuer`、`cert_expiry`、`cert_days_remaining`、`phases_exclusive`、`timings{dns,connect,tls,ttfb,redirect,download,total}`、`download{bytes,ms,bps,truncated}`、`redirects`、`headers[{name,value}]`、`body_snippet`；旧路径仍为 `url/status/status_text/remote_ip/tls/cert_expiry/redirects/dns_ms/connect_ms/tls_ms/ttfb_ms/total_ms/body_snippet/proto/tls_version/cert_issuer/headers`。
+**v2 结果字段**（snake_case，新字段只在 v2 路径出现）：`kind`、`url`、`final_url`、`method`、`status`、`status_text`、`status_match`、`server_ip`、`protocol`（恒为 `HTTP/1.1`）、`tls`、`tls_version`、`cert_issuer`、`cert_expiry`、`cert_days_remaining`、`phases_exclusive`、`timings{dns,connect,tls,ttfb,redirect,download,total}`、`download{bytes,ms,bps,truncated}`、`redirects`、`headers[{name,value}]`、`body_snippet`；旧路径仍为 `url/status/status_text/remote_ip/tls/cert_expiry/redirects/dns_ms/connect_ms/tls_ms/ttfb_ms/total_ms/body_snippet/proto/tls_version/cert_issuer/headers`。
+
+**升级顺序**：新探针（本版）会产出 v2 结构，需要配套的新服务端才能完整解析与展示。**先升级服务端、再升级探针**：服务端按能力协商（`probe.http.v2`）决定是否下发 v2 参数，老服务端既不下发 v2 参数、新探针也不会误走 v2（空参数继续走旧结构），因此顺序错了也不会解析失败，但新探针的 v2 能力要等服务端升级后才用得上。
 
 ---
 

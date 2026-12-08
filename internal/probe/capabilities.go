@@ -63,7 +63,7 @@ func JobFeatures(job model.Job) []string {
 	if supportsFeature(FeaturePingv2) && ProbeKind(job) == KindPing {
 		feats = append(feats, FeaturePingv2)
 	}
-	if job.HTTP != nil && ProbeKind(job) == KindHTTP && supportsFeature(FeatureHTTPv2) {
+	if ProbeKind(job) == KindHTTP && supportsFeature(FeatureHTTPv2) && httpProbeUsesV2(job) {
 		feats = append(feats, FeatureHTTPv2)
 	}
 	return feats

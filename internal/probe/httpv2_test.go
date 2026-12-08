@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -121,7 +123,7 @@ func TestHTTPV1ResultJSONFrozen(t *testing.T) {
 func TestHTTPProbeRejectsV2ParamsOnV1Entry(t *testing.T) {
 	_, err := HTTPProbe(context.Background(), model.Job{
 		Kind: KindHTTP, Target: "http://example.com/", TimeoutMS: 1000,
-		HTTP: &model.HTTPOptions{Method: "GET"},
+		HTTP: &model.HTTPOptions{Method: "POST"},
 	}, true)
 	if err == nil || !strings.Contains(err.Error(), "HTTPProbeV2") {
 		t.Fatalf("v1 入口带 v2 参数应报错，实际: %v", err)
@@ -160,8 +162,11 @@ func TestHTTPProbeV2RunProbeRouting(t *testing.T) {
 	if !strings.Contains(outcome.Output, "下载 2 字节") {
 		t.Fatalf("摘要文本异常: %q", outcome.Output)
 	}
-	if feats := JobFeatures(model.Job{Kind: KindHTTP, HTTP: &model.HTTPOptions{}}); len(feats) != 1 || feats[0] != FeatureHTTPv2 {
+	if feats := JobFeatures(model.Job{Kind: KindHTTP, HTTP: &model.HTTPOptions{Method: "POST"}}); len(feats) != 1 || feats[0] != FeatureHTTPv2 {
 		t.Fatalf("结果 features 应含 %s，实际 %+v", FeatureHTTPv2, feats)
+	}
+	if feats := JobFeatures(model.Job{Kind: KindHTTP, HTTP: &model.HTTPOptions{}}); len(feats) != 0 {
+		t.Fatalf("空 http 参数走 v1，不应声明 %s，实际 %+v", FeatureHTTPv2, feats)
 	}
 }
 
@@ -1012,4 +1017,711 @@ func TestHTTPProbeV2SlowDNSServerPhases(t *testing.T) {
 	if report.Download.Bytes != int64(len("ok")) {
 		t.Fatalf("下载字节异常: %+v", report.Download)
 	}
+}
+
+// TestHTTPProbeV2HTTPSAlwaysHTTP11 覆盖「v2 统一只用 HTTP/1.1 计时」：
+// 服务器即使声明了 ALPN h2（httptest.EnableHTTP2），探测也必须按 HTTP/1.1 完成，
+// 结果里的 protocol 如实为 HTTP/1.1，且 tls 段单独计时大于 0。
+//
+// 为什么强制 1.1：h2 的流控、多路复用与连接复用会让「一次探测 = 一次握手 + 一次
+// 响应」的阶段互斥计时失真（首字节回调与连接建立不再一一对应）。
+func TestHTTPProbeV2HTTPSAlwaysHTTP11(t *testing.T) {
+	var serverProto atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverProto.Store(r.Proto)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("tls-h11"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 服务器只声明 h2：下面的 HTTP/1.1 必然是客户端主动降级的结果。
+	if got := srv.TLS.NextProtos; len(got) != 1 || got[0] != "h2" {
+		t.Fatalf("httptest 服务器 ALPN 期望 [h2]，实际 %v", got)
+	}
+
+	report, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: srv.URL, TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{Insecure: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("HTTPS 探测失败: %v", err)
+	}
+	if report.Protocol != "HTTP/1.1" {
+		t.Fatalf("v2 必须按 HTTP/1.1 测量，protocol = %q", report.Protocol)
+	}
+	if got, _ := serverProto.Load().(string); got != "HTTP/1.1" {
+		t.Fatalf("服务端看到的协议 = %q，期望 HTTP/1.1", got)
+	}
+	if !report.TLS || report.TLSVersion != "TLS 1.3" && report.TLSVersion != "TLS 1.2" {
+		t.Fatalf("TLS 信息异常: %+v", report)
+	}
+	if report.Timings.TLS <= 0 {
+		t.Fatalf("HTTPS 请求必须有大于 0 的 tls 段: %+v", report.Timings)
+	}
+	if report.Timings.Connect <= 0 || report.Timings.TTFB <= 0 {
+		t.Fatalf("connect/ttfb 段应大于 0: %+v", report.Timings)
+	}
+	assertPhasesExclusive(t, report.Timings)
+	if report.Download.Bytes != int64(len("tls-h11")) {
+		t.Fatalf("下载字节异常: %+v", report.Download)
+	}
+}
+
+// TestNewHTTPV2TransportDisablesH2 守护传输层配置：v2 必须显式关闭 h2
+// （TLSNextProto 非 nil 空 map）、ALPN 只声明 http/1.1、响应头上限 256KB。
+func TestNewHTTPV2TransportDisablesH2(t *testing.T) {
+	transport := newHTTPV2Transport(false, &httpV2Dialer{dialer: &net.Dialer{}})
+	if transport.ForceAttemptHTTP2 {
+		t.Fatal("v2 不得开启 ForceAttemptHTTP2")
+	}
+	if transport.TLSNextProto == nil || len(transport.TLSNextProto) != 0 {
+		t.Fatalf("TLSNextProto 必须是非 nil 空 map（net/http 文档化的关闭 h2 方式），实际 %v", transport.TLSNextProto)
+	}
+	if transport.TLSClientConfig == nil {
+		t.Fatal("TLSClientConfig 必须存在（用于固定 ALPN）")
+	}
+	if got := transport.TLSClientConfig.NextProtos; len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ALPN 必须只声明 http/1.1，实际 %v", got)
+	}
+	if transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("未开启 insecure 时不得跳过证书校验")
+	}
+	if transport.MaxResponseHeaderBytes != 256<<10 {
+		t.Fatalf("响应头上限应为 256KB，实际 %d", transport.MaxResponseHeaderBytes)
+	}
+
+	insecure := newHTTPV2Transport(true, &httpV2Dialer{dialer: &net.Dialer{}})
+	if !insecure.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("insecure 时 TLSClientConfig 必须跳过证书校验")
+	}
+	if got := insecure.TLSClientConfig.NextProtos; len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("insecure 时 ALPN 同样只能声明 http/1.1，实际 %v", got)
+	}
+}
+
+// TestHTTPProbeV2RejectsOversizedResponseHeader 覆盖响应头上限 256KB：
+// 超大响应头（异常/恶意服务端）必须直接报错，而不是把内存吃满或静默截断。
+func TestHTTPProbeV2RejectsOversizedResponseHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Big", strings.Repeat("a", 300<<10))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("never"))
+	}))
+	defer srv.Close()
+
+	_, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: srv.URL, TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{},
+	}, true)
+	if err == nil {
+		t.Fatal("超大响应头必须报错，而不是把内存吃满")
+	}
+	// 错误文案会被 shortHTTPError 截到 100 字，这里两种写法都接受（取决于截断位置）。
+	if msg := err.Error(); !strings.Contains(msg, "exceeded") && !strings.Contains(msg, "transport connection broken") {
+		t.Fatalf("超大响应头应报 headers exceeded，实际: %v", err)
+	}
+	// 正常大小的响应头不受影响（上限不是 0）。
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Big", strings.Repeat("a", 64<<10))
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ok.Close()
+	if _, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: ok.URL, TimeoutMS: 5000, HTTP: &model.HTTPOptions{},
+	}, true); err != nil {
+		t.Fatalf("64KB 响应头应正常放行: %v", err)
+	}
+}
+
+// TestHTTPProbeRoutingRequiresV2 守护 v1/v2 路由：只有当 HTTP 参数确实需要 v2 能力
+// （与服务端 httpOptionsRequireV2 同口径）或任务显式声明 probe.http.v2 时才走 v2。
+//
+// 目的：新服务端可能给所有 http 任务都带上空的 http 对象。若这类任务走 v2，
+// 结果会变成新结构，老服务端解析会失败——所以空参数/全默认参数必须继续走 v1。
+func TestHTTPProbeRoutingRequiresV2(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name   string
+		opts   *model.HTTPOptions
+		feats  []string
+		wantV2 bool
+	}{
+		{"nil", nil, nil, false},
+		{"empty", &model.HTTPOptions{}, nil, false},
+		{"default-method", &model.HTTPOptions{Method: "GET"}, nil, false},
+		{"follow-true", &model.HTTPOptions{FollowRedirect: boolPtr(true)}, nil, false},
+		{"feature-declared", &model.HTTPOptions{}, []string{FeatureHTTPv2}, true},
+		{"post", &model.HTTPOptions{Method: "POST"}, nil, true},
+		{"headers", &model.HTTPOptions{Headers: map[string]string{"Accept": "*/*"}}, nil, true},
+		{"cookie", &model.HTTPOptions{Cookie: "a=b"}, nil, true},
+		{"insecure", &model.HTTPOptions{Insecure: true}, nil, true},
+		{"follow-false", &model.HTTPOptions{FollowRedirect: boolPtr(false)}, nil, true},
+		{"max-redirects", &model.HTTPOptions{MaxRedirects: 2}, nil, true},
+		{"download-bytes", &model.HTTPOptions{DownloadBytes: 1024}, nil, true},
+		{"include-headers", &model.HTTPOptions{IncludeHeaders: true}, nil, true},
+		{"expect-status", &model.HTTPOptions{ExpectStatus: []int{200}}, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := httpProbeUsesV2(model.Job{Kind: KindHTTP, Target: srv.URL, HTTP: tc.opts, Features: tc.feats}); got != tc.wantV2 {
+				t.Fatalf("httpProbeUsesV2 = %v，期望 %v", got, tc.wantV2)
+			}
+			outcome, err := RunProbe(context.Background(), model.Job{
+				Kind: KindHTTP, Target: srv.URL, TimeoutMS: 5000, HTTP: tc.opts, Features: tc.feats,
+			}, true)
+			if err != nil {
+				t.Fatalf("探测失败: %v", err)
+			}
+			hasTimings := strings.Contains(string(outcome.Data), `"timings"`)
+			if hasTimings != tc.wantV2 {
+				t.Fatalf("结果是否含 v2 字段 timings = %v，期望 %v：%s", hasTimings, tc.wantV2, outcome.Data)
+			}
+			hasKind := strings.Contains(string(outcome.Data), `"kind"`)
+			if hasKind != tc.wantV2 {
+				t.Fatalf("结果是否含 v2 字段 kind = %v，期望 %v：%s", hasKind, tc.wantV2, outcome.Data)
+			}
+		})
+	}
+}
+
+// TestHTTPProbeBareTargetRejected 覆盖空 http 对象 + 裸域名目标：v1 与 v2 入口都要
+// 给出与 v1 完全一致的 URL 形态错误，不能变成别的参数错误或「看起来成功」。
+func TestHTTPProbeBareTargetRejected(t *testing.T) {
+	const want = "无效的 URL：example.com（需要 http:// 或 https:// 开头）"
+	jobs := map[string]model.Job{
+		"v1":            {Kind: KindHTTP, Target: "example.com", TimeoutMS: 1000},
+		"v2-empty-http": {Kind: KindHTTP, Target: "example.com", TimeoutMS: 1000, HTTP: &model.HTTPOptions{}},
+		"v2-feature":    {Kind: KindHTTP, Target: "example.com", TimeoutMS: 1000, HTTP: &model.HTTPOptions{}, Features: []string{FeatureHTTPv2}},
+	}
+	for name, job := range jobs {
+		t.Run(name, func(t *testing.T) {
+			if _, err := RunProbe(context.Background(), job, true); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("错误文案应与 v1 逐字一致（%q），实际: %v", want, err)
+			}
+		})
+	}
+
+	// 其余形态（纯路径、非 http(s) 协议、空目标）同样报 URL 形态错误，
+	// 而不是变成其他参数错误。
+	for _, target := range []string{"/just/a/path", "ftp://example.com/", "  "} {
+		if _, err := RunProbe(context.Background(), model.Job{
+			Kind: KindHTTP, Target: target, TimeoutMS: 1000, HTTP: &model.HTTPOptions{},
+		}, true); err == nil || !strings.Contains(err.Error(), "无效的 URL") || !strings.Contains(err.Error(), "需要 http:// 或 https:// 开头") {
+			t.Fatalf("目标 %q 应报 URL 形态错误，实际: %v", target, err)
+		}
+	}
+
+	// 直接调 v2 入口同样一致（URL 形态校验先于参数校验）。
+	if _, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "example.com", TimeoutMS: 1000,
+		HTTP: &model.HTTPOptions{Method: "DELETE"},
+	}, true); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("URL 形态错误应优先于参数错误，实际: %v", err)
+	}
+}
+
+// TestHTTPProbeV2RedirectLimitRequests 用请求计数断言跳转上限的边界：
+// max_redirects=N 恰好允许 N 次跳转（共 N+1 个请求），第 N+1 次跳转在发出请求
+// 之前就被拒绝，不会产生额外请求。
+func TestHTTPProbeV2RedirectLimitRequests(t *testing.T) {
+	newChain := func(t *testing.T) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var hits atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var n int
+			if _, err := fmt.Sscanf(r.URL.Path, "/%d", &n); err != nil {
+				t.Errorf("非预期路径: %s", r.URL.Path)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/%d", n+1), http.StatusFound)
+		}))
+		return srv, &hits
+	}
+
+	// 无限跳转链：max=N 时必须失败，且只发出 N+1 个请求。
+	for _, max := range []int{1, 2} {
+		srv, hits := newChain(t)
+		_, err := HTTPProbeV2(context.Background(), model.Job{
+			Kind: KindHTTP, Target: srv.URL + "/0", TimeoutMS: 5000,
+			HTTP: &model.HTTPOptions{MaxRedirects: max},
+		}, true)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "重定向次数过多") {
+			t.Fatalf("max=%d：超过上限应报错，实际: %v", max, err)
+		}
+		if got := hits.Load(); got != int32(max+1) {
+			t.Fatalf("max=%d：应恰好发出 %d 个请求（初始 + %d 次跳转），实际 %d", max, max+1, max, got)
+		}
+	}
+
+	// max=0 视为未设置（omitempty），走缺省 5：第 6 次跳转前拒绝，共 6 个请求。
+	srv, hits := newChain(t)
+	_, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: srv.URL + "/0", TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{MaxRedirects: 0},
+	}, true)
+	srv.Close()
+	if err == nil || !strings.Contains(err.Error(), "超过 5 次") {
+		t.Fatalf("max=0 应按缺省 5 次拒绝，实际: %v", err)
+	}
+	if got := hits.Load(); got != 6 {
+		t.Fatalf("max=0：应发出 6 个请求，实际 %d", got)
+	}
+
+	// 恰好用完 N 次跳转时必须成功，且 redirects 如实计数。
+	for _, n := range []int{1, 2} {
+		var hits atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var step int
+			if _, err := fmt.Sscanf(r.URL.Path, "/%d", &step); err != nil {
+				t.Errorf("非预期路径: %s", r.URL.Path)
+				return
+			}
+			if step == n {
+				_, _ = w.Write([]byte("done"))
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/%d", step+1), http.StatusFound)
+		}))
+		report, err := HTTPProbeV2(context.Background(), model.Job{
+			Kind: KindHTTP, Target: srv.URL + "/0", TimeoutMS: 5000,
+			HTTP: &model.HTTPOptions{MaxRedirects: n},
+		}, true)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("max=%d：恰好用完跳转次数不应报错: %v", n, err)
+		}
+		if report.Redirects != n || report.Status != http.StatusOK {
+			t.Fatalf("max=%d：redirects=%d status=%d", n, report.Redirects, report.Status)
+		}
+		if got := hits.Load(); got != int32(n+1) {
+			t.Fatalf("max=%d：应发出 %d 个请求，实际 %d", n, n+1, got)
+		}
+	}
+}
+
+// TestHTTPProbeV2RejectsUserinfo 覆盖带用户名/密码的地址：初始 URL 与重定向目标
+// 都必须拒绝，且错误文案固定（不能把凭据回显到错误里）。
+func TestHTTPProbeV2RejectsUserinfo(t *testing.T) {
+	const want = "安全策略拦截：地址不能包含用户名或密码"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var hit atomic.Int32
+		hit.Add(1)
+		_, _ = w.Write([]byte("should-not-run"))
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	_, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "http://user:s3cr3t@" + host + "/", TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{},
+	}, true)
+	if err == nil || err.Error() != want {
+		t.Fatalf("初始 URL 带 userinfo 应返回固定文案 %q，实际: %v", want, err)
+	}
+
+	// 重定向目标带 userinfo：同样是安全拦截，且不发出第二跳请求。
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://user:s3cr3t@"+strings.TrimPrefix(target.URL, "http://")+"/next", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	_, err = HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: redirector.URL, TimeoutMS: 5000, HTTP: &model.HTTPOptions{},
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("跳转目标带 userinfo 应被拦截（%q），实际: %v", want, err)
+	}
+	if strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("错误文案不得回显密码: %v", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("被拦截的跳转目标不应收到请求，实际 %d 次", targetHits.Load())
+	}
+
+	// url/final_url 输出前一律去掉 userinfo（防御性：即使上游漏拦也不泄露）。
+	parsed, parseErr := url.Parse("https://user:s3cr3t@example.com/path?q=1#frag")
+	if parseErr != nil {
+		t.Fatalf("解析测试 URL 失败: %v", parseErr)
+	}
+	if got := httpV2URLString(parsed); got != "https://example.com/path?q=1#frag" {
+		t.Fatalf("httpV2URLString 应去掉 userinfo，实际 %q", got)
+	}
+	if parsed.User == nil {
+		t.Fatal("httpV2URLString 不得修改入参")
+	}
+	if got := httpV2URLString(nil); got != "" {
+		t.Fatalf("nil URL 应返回空串，实际 %q", got)
+	}
+	plain, _ := url.Parse("http://example.com/x")
+	if got := httpV2URLString(plain); got != "http://example.com/x" {
+		t.Fatalf("无 userinfo 时不应改写 URL，实际 %q", got)
+	}
+}
+
+// TestCollectHTTPV2HeadersMasksSecrets 覆盖响应头脱敏扩展：除 set-cookie 外，
+// 鉴权/令牌/密钥类头以及名称含 token/secret/session 的头都只保留存在性。
+func TestCollectHTTPV2HeadersMasksSecrets(t *testing.T) {
+	header := http.Header{
+		"Set-Cookie":          {"sid=1; HttpOnly"},
+		"Authorization":       {"Bearer abc123"},
+		"Proxy-Authorization": {"Basic dXNlcjpwYXNz"},
+		"Www-Authenticate":    {`Basic realm="corp"`},
+		"X-Api-Key":           {"k-123456"},
+		"X-Auth-Token":        {"t-abcdef"},
+		"X-Csrf-Token":        {"c-1"},
+		"X-Session-Id":        {"sess-9"},
+		"X-Secret-Blob":       {"shhh"},
+		"Server":              {"nginx"},
+		"Content-Type":        {"text/plain"},
+	}
+	out := collectHTTPV2Headers(header)
+	if len(out) != len(header) {
+		t.Fatalf("每条响应头都应保留存在性：%d != %d", len(out), len(header))
+	}
+
+	// 名称必须已转小写且按名称排序（保证结果可比对）。
+	names := make([]string, 0, len(out))
+	masked := make(map[string]string, len(out))
+	for _, h := range out {
+		if h.Name != strings.ToLower(h.Name) {
+			t.Fatalf("响应头名称应小写: %+v", h)
+		}
+		names = append(names, h.Name)
+		masked[h.Name] = h.Value
+	}
+	if !sort.StringsAreSorted(names) {
+		t.Fatalf("响应头应按名称排序: %v", names)
+	}
+
+	for _, name := range []string{
+		"set-cookie", "authorization", "proxy-authorization", "www-authenticate",
+		"x-api-key", "x-auth-token", "x-csrf-token", "x-session-id", "x-secret-blob",
+	} {
+		if got, ok := masked[name]; !ok || got != "***" {
+			t.Fatalf("响应头 %s 必须脱敏为 ***（存在性保留），实际 %q（存在 %v）", name, got, ok)
+		}
+	}
+	for name, want := range map[string]string{"server": "nginx", "content-type": "text/plain"} {
+		if got := masked[name]; got != want {
+			t.Fatalf("普通响应头 %s 不应被脱敏：%q != %q", name, got, want)
+		}
+	}
+	if !httpV2HeaderNeedsMask("x-Amz-Security-Token") || httpV2HeaderNeedsMask("content-length") {
+		t.Fatal("httpV2HeaderNeedsMask 判定异常（应不区分大小写地覆盖凭据类头）")
+	}
+}
+
+// TestHTTPProbeV2IncludeHeadersMasksAuth 端到端验证脱敏：服务端下发的凭据类响应头
+// 不得出现在结果 JSON 里。
+func TestHTTPProbeV2IncludeHeadersMasksAuth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Authorization", "Bearer leaked-access-token")
+		w.Header().Set("X-Api-Key", "leaked-api-key")
+		w.Header().Set("Www-Authenticate", `Bearer realm="x"`)
+		w.Header().Set("X-Session-Id", "leaked-session")
+		w.Header().Set("Server", "test-server")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	report, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: srv.URL, TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{IncludeHeaders: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("响应头采集失败: %v", err)
+	}
+	raw, _ := json.Marshal(report)
+	for _, leak := range []string{"leaked-access-token", "leaked-api-key", "leaked-session", `realm="x"`} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("凭据类响应头泄漏到结果里: %q（%s）", leak, raw)
+		}
+	}
+	if !strings.Contains(string(raw), "test-server") {
+		t.Fatalf("普通响应头应正常输出: %s", raw)
+	}
+}
+
+// TestHTTPProbeV2RelativeRedirect 覆盖相对跳转（Location 是 "/b"）：
+// 解析后仍是同一主机，应正常跟随并如实记录 final_url/redirects。
+func TestHTTPProbeV2RelativeRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b?x=1", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("relative-ok"))
+	}))
+	defer srv.Close()
+
+	report, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: srv.URL + "/a", TimeoutMS: 5000, HTTP: &model.HTTPOptions{},
+	}, true)
+	if err != nil {
+		t.Fatalf("相对跳转失败: %v", err)
+	}
+	if report.Status != http.StatusOK || report.Redirects != 1 {
+		t.Fatalf("相对跳转结果异常: %+v", report)
+	}
+	if report.FinalURL != srv.URL+"/b?x=1" {
+		t.Fatalf("final_url = %q，期望 %q", report.FinalURL, srv.URL+"/b?x=1")
+	}
+	if report.Download.Bytes != int64(len("relative-ok")) {
+		t.Fatalf("下载字节异常: %+v", report.Download)
+	}
+	assertPhasesExclusive(t, report.Timings)
+}
+
+// TestHTTPProbeV2RedirectHTTPSDowngrade 覆盖 https→http 降级跳转：允许跟随，
+// 且首跳的 tls 段照常计时（不被跳转吞掉或算成 0）。
+func TestHTTPProbeV2RedirectHTTPSDowngrade(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("downgraded"))
+	}))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/after", http.StatusFound)
+	}))
+	defer secure.Close()
+
+	// 自签证书需要 insecure；allowPrivate=true 让回环首跳与目标都放行。
+	report, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: secure.URL, TimeoutMS: 5000,
+		HTTP: &model.HTTPOptions{Insecure: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("https→http 降级跳转应允许: %v", err)
+	}
+	if report.Status != http.StatusOK || report.Redirects != 1 {
+		t.Fatalf("降级跳转结果异常: %+v", report)
+	}
+	if !strings.HasPrefix(report.FinalURL, "http://") || !strings.HasSuffix(report.FinalURL, "/after") {
+		t.Fatalf("final_url 应为降级后的 http 地址，实际 %q", report.FinalURL)
+	}
+	if !report.TLS || report.Timings.TLS <= 0 {
+		t.Fatalf("首跳 HTTPS 的 tls 段应大于 0: %+v", report)
+	}
+	if report.Timings.Redirect <= 0 {
+		t.Fatalf("发生跳转时 redirect 段应大于 0: %+v", report.Timings)
+	}
+	if report.Download.Bytes != int64(len("downgraded")) {
+		t.Fatalf("下载字节异常: %+v", report.Download)
+	}
+	assertPhasesExclusive(t, report.Timings)
+}
+
+// allowLoopbackV4Only 是 SSRF 回归测试用的 guard：放行 IPv4 回环（httptest 只能监听
+// 回环地址）、拦截其余全部地址。生产路径固定使用 IsBlockedProbeIP。
+func allowLoopbackV4Only(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 127 {
+		return false
+	}
+	return true
+}
+
+// TestHTTPProbeV2BlocksSensitiveRedirectTargets 覆盖跳转目标 SSRF 回归：
+// 云元数据、IPv4-mapped 私网、IPv6 回环都必须被拦，且是在发请求之前拦下。
+func TestHTTPProbeV2BlocksSensitiveRedirectTargets(t *testing.T) {
+	for _, target := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:10.0.0.1]/",
+		"http://[::1]/",
+		"http://10.0.0.5/",
+	} {
+		t.Run(target, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target, http.StatusFound)
+			}))
+			defer srv.Close()
+
+			_, err := runHTTPProbeV2(context.Background(), model.Job{
+				Kind: KindHTTP, Target: srv.URL, TimeoutMS: 5000, HTTP: &model.HTTPOptions{},
+			}, false, allowLoopbackV4Only)
+			if err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
+				t.Fatalf("跳转到 %s 应被拦截，实际: %v", target, err)
+			}
+		})
+	}
+
+	// 首跳本身是敏感地址：生产 guard 必须拦下，且不发出任何连接。
+	if _, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "http://169.254.169.254/latest/meta-data/", TimeoutMS: 1000,
+		HTTP: &model.HTTPOptions{},
+	}, false); err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
+		t.Fatalf("云元数据首跳应被拦截，实际: %v", err)
+	}
+	if _, err := HTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "http://[::ffff:10.0.0.1]/", TimeoutMS: 1000,
+		HTTP: &model.HTTPOptions{},
+	}, false); err == nil || !strings.Contains(err.Error(), "安全策略拦截") {
+		t.Fatalf("IPv4-mapped 私网首跳应被拦截，实际: %v", err)
+	}
+}
+
+// TestHTTPProbeV2DNSRebindingFailsClosed 覆盖 DNS 重绑定/投毒：
+//
+//  1. 解析结果里只要混进一条私网地址就整次拒绝——不能「先试第一条」；
+//  2. 每跳只解析一次并立即校验全部应答，第二次查询改答私网地址也没有可乘之机。
+func TestHTTPProbeV2DNSRebindingFailsClosed(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("should-not-run"))
+	}))
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("解析 httptest 地址失败: %v", err)
+	}
+
+	// 同一应答里同时给一条可达的回环地址和一条私网地址。
+	dns := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+		resp := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+			aAnswer(t, "rebind.test.", "127.0.0.1", 1),
+			aAnswer(t, "rebind.test.", "10.11.12.13", 1),
+		})
+		return resp, resp
+	})
+	_, err = runHTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "http://rebind.test:" + port + "/", TimeoutMS: 3000,
+		HTTP: &model.HTTPOptions{DNSServer: dns.addr},
+	}, false, allowLoopbackV4Only)
+	if err == nil || !strings.Contains(err.Error(), "安全策略拦截") || !strings.Contains(err.Error(), "10.11.12.13") {
+		t.Fatalf("应答里含私网地址时必须拦截并指出地址，实际: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("解析出私网地址时不得发出任何请求，实际 %d 次", hits.Load())
+	}
+
+	// 首次答公网、再次改答私网（典型重绑定）：解析只发生一次，没有第二次机会。
+	var queries atomic.Int32
+	dns2 := startFakeDNS(t, func(query []byte) ([]byte, []byte) {
+		n := queries.Add(1)
+		addr := "93.184.216.34"
+		if n > 1 {
+			addr = "10.11.12.13"
+		}
+		resp := buildDNSResponse(t, query, false, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+			aAnswer(t, "flip.test.", addr, 1),
+		})
+		return resp, resp
+	})
+	_, _ = runHTTPProbeV2(context.Background(), model.Job{
+		Kind: KindHTTP, Target: "http://flip.test:" + port + "/", TimeoutMS: 400,
+		HTTP: &model.HTTPOptions{DNSServer: dns2.addr},
+	}, false, allowLoopbackV4Only)
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("每跳只应解析一次（重绑定没有第二次机会），实际 %d 次", got)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("解析到公网地址但目标未连通时不应打通本地服务器，实际 %d 次", hits.Load())
+	}
+}
+
+// TestHTTPV2FinalizeClampsAbnormalTimestamps 是属性式测试：在随机/异常时间戳组合下
+// （乱序、早于起点、晚于结束、缺段、多跳），各段都必须 >= 0 且 sum 严格等于 total。
+func TestHTTPV2FinalizeClampsAbnormalTimestamps(t *testing.T) {
+	rng := rand.New(rand.NewSource(20251208))
+	base := time.Now()
+	pickOffset := func() time.Duration {
+		// 覆盖负值（时钟回拨/早于起点）与跨越结束时刻的正值。
+		return time.Duration(rng.Intn(41)-20) * time.Millisecond
+	}
+
+	assert := func(t *testing.T, timings HTTPV2Timings) {
+		t.Helper()
+		for name, v := range map[string]float64{
+			"dns": timings.DNS, "connect": timings.Connect, "tls": timings.TLS,
+			"ttfb": timings.TTFB, "redirect": timings.Redirect, "download": timings.Download,
+			"total": timings.Total,
+		} {
+			if v < 0 {
+				t.Fatalf("阶段 %s 为负值: %+v", name, timings)
+			}
+		}
+		sum := timings.DNS + timings.Connect + timings.TLS +
+			timings.TTFB + timings.Redirect + timings.Download
+		if sum != timings.Total {
+			t.Fatalf("sum(%v) = %.6f 与 total %.6f 不严格相等: %+v", sum, sum, timings.Total, timings)
+		}
+	}
+
+	for i := 0; i < 500; i++ {
+		trace := newHTTPV2Trace()
+		start := base.Add(pickOffset())
+		trace.markStart(start)
+
+		trace.mu.Lock()
+		if rng.Intn(2) == 0 {
+			trace.dnsSet = true
+			trace.dnsDone = start.Add(pickOffset())
+		}
+		if rng.Intn(2) == 0 {
+			trace.connSet = true
+			trace.connDone = start.Add(pickOffset())
+		}
+		if rng.Intn(2) == 0 {
+			trace.tlsSet = true
+			trace.tlsDone = start.Add(pickOffset())
+		}
+		hops := rng.Intn(4) // 0 表示没有任何首字节回调（例如请求失败）
+		for h := 0; h < hops; h++ {
+			trace.hopFirstByte = append(trace.hopFirstByte, start.Add(pickOffset()))
+		}
+		trace.mu.Unlock()
+
+		end := start.Add(pickOffset())
+		timings := trace.finalize(start, end)
+		assert(t, timings)
+
+		// total 不应超过真实经过的时间（各段按微秒截断，只会更小）。
+		if elapsed := durationMs(end.Sub(start)); timings.Total > elapsed+1e-9 && elapsed > 0 {
+			t.Fatalf("total %.6f 超过了经过时间 %.6f: %+v", timings.Total, elapsed, timings)
+		}
+	}
+
+	// 极端组合：所有边界都晚于结束时刻 / 都早于起点。
+	trace := newHTTPV2Trace()
+	trace.markStart(base)
+	trace.mu.Lock()
+	trace.dnsSet, trace.dnsDone = true, base.Add(time.Hour)
+	trace.connSet, trace.connDone = true, base.Add(2*time.Hour)
+	trace.tlsSet, trace.tlsDone = true, base.Add(3*time.Hour)
+	trace.hopFirstByte = []time.Time{base.Add(4 * time.Hour), base.Add(5 * time.Hour)}
+	trace.mu.Unlock()
+	assert(t, trace.finalize(base, base.Add(time.Minute)))
+
+	trace = newHTTPV2Trace()
+	trace.markStart(base)
+	trace.mu.Lock()
+	trace.dnsSet, trace.dnsDone = true, base.Add(-time.Hour)
+	trace.connSet, trace.connDone = true, base.Add(-time.Minute)
+	trace.tlsSet, trace.tlsDone = true, base.Add(-time.Second)
+	trace.hopFirstByte = []time.Time{base.Add(-time.Millisecond), base.Add(-time.Nanosecond)}
+	trace.mu.Unlock()
+	assert(t, trace.finalize(base, base.Add(time.Minute)))
+
+	// end 早于 start（时钟回拨到过去）：total 钳到 0，仍然非负且 sum == total。
+	trace = newHTTPV2Trace()
+	trace.markStart(base)
+	assert(t, trace.finalize(base, base.Add(-time.Second)))
 }

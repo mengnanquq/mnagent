@@ -41,6 +41,12 @@ const (
 	httpV2ReadBufBytes = 32 << 10
 )
 
+// httpV2MaxResponseHeaderBytes 是响应头上限（256KB，net/http 缺省为 10MB）。
+const httpV2MaxResponseHeaderBytes = 256 << 10
+
+// httpV2UserinfoBlocked 是带用户名/密码的 URL 的统一拦截文案。
+const httpV2UserinfoBlocked = "安全策略拦截：地址不能包含用户名或密码"
+
 // httpV2ForbiddenHeaders 是不允许由任务覆盖的请求头：逐跳头（RFC 7230 §6.1）
 // 与由传输层/框架决定语义的头。允许覆盖 Host 会让 SSRF 校验与 SNI 目标脱节；
 // 允许覆盖 Content-Length/Transfer-Encoding 会让报文与声明不一致（请求走私）。
@@ -72,8 +78,12 @@ type HTTPHeader struct {
 // 各阶段互不重叠：dns 是首跳解析耗时，connect 是首跳 TCP 建连（已扣除 dns），
 // tls 是首跳握手，ttfb 是首跳从建连/握手结束到首个响应字节，
 // redirect 是所有后续跳转耗时（含其 dns/connect/tls/ttfb，只有发生跳转时非 0），
-// download 是从最终响应首个字节到读取结束。sum(dns,connect,tls,ttfb,redirect,download)
-// 与 total 相等（按构造，见 httpV2Trace.finalize）。
+// download 是从最终响应首个字节到读取结束。
+//
+// 不变式：每段都 >= 0，且 sum(dns,connect,tls,ttfb,redirect,download) 严格等于 total。
+// 时间戳来自不同 goroutine、也可能因时钟校正而乱序，finalize 会先把各边界钳到
+// [起点, 结束] 并对乱序边界按「段长 0」处理（见 httpV2Trace.finalize），因此即使
+// 时间戳异常，上面的不变式仍然成立。
 type HTTPV2Timings struct {
 	DNS      float64 `json:"dns"`
 	Connect  float64 `json:"connect"`
@@ -95,8 +105,12 @@ type HTTPV2Download struct {
 
 // HTTPReportV2 是 HTTP 拨测 v2 的结构化结果。
 //
-// 只在任务带 http 参数（job.HTTP != nil）时产生；不带参数的老任务仍然走
-// HTTPProbe 的旧路径，结果 JSON 逐字节不变。字段名统一 snake_case。
+// 只在任务确实需要 v2 能力时产生（见 probe.go 的 httpProbeUsesV2）；不需要 v2 的
+// 任务（含只下发空 http 对象的新服务端）仍然走 HTTPProbe 的旧路径，结果 JSON 逐字节
+// 不变。字段名统一 snake_case。
+//
+// Protocol 是最终响应的 HTTP 版本：v2 统一按 HTTP/1.1 拨测（见 newHTTPV2Transport
+// 的注释），因此这里如实输出 "HTTP/1.1"。
 type HTTPReportV2 struct {
 	Kind              string         `json:"kind"`
 	URL               string         `json:"url"`
@@ -311,11 +325,17 @@ func runHTTPProbeV2(ctx context.Context, job model.Job, allowPrivate bool, guard
 	if guard == nil {
 		guard = IsBlockedProbeIP
 	}
-	opts, err := normalizeHTTPV2Options(*job.HTTP)
+	// URL 形态先于参数校验：与 v1 同口径、同文案，且避免「参数非法」把「目标不是
+	// http(s) URL」这种根因盖掉（例如 Target 是裸域名时，先报 URL 无效）。
+	parsed, err := parseHTTPProbeURL(job.Target)
 	if err != nil {
 		return HTTPReportV2{}, err
 	}
-	parsed, err := parseHTTPProbeURL(job.Target)
+	// 带用户名/密码的 URL 不允许探测：凭据会进请求头与日志，重定向链也会把它传播出去。
+	if parsed.User != nil {
+		return HTTPReportV2{}, errors.New(httpV2UserinfoBlocked)
+	}
+	opts, err := normalizeHTTPV2Options(*job.HTTP)
 	if err != nil {
 		return HTTPReportV2{}, err
 	}
@@ -333,8 +353,8 @@ func runHTTPProbeV2(ctx context.Context, job model.Job, allowPrivate bool, guard
 	timeout := probeTimeout(ctx, job.TimeoutMS)
 	report := HTTPReportV2{
 		Kind:            KindHTTP,
-		URL:             parsed.String(),
-		FinalURL:        parsed.String(),
+		URL:             httpV2URLString(parsed),
+		FinalURL:        httpV2URLString(parsed),
 		Method:          opts.method,
 		TLS:             parsed.Scheme == "https",
 		PhasesExclusive: true,
@@ -378,18 +398,23 @@ func runHTTPProbeV2(ctx context.Context, job model.Job, allowPrivate bool, guard
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			redirects = len(via)
 			if !opts.followRedirect {
 				// 保留 3xx 响应本身（status 原样回传，redirects 记 0）。
 				redirects = 0
 				return http.ErrUseLastResponse
 			}
-			if len(via) > opts.maxRedirects {
+			// via 是「已经发出过的请求」，因此 len(via) 就是本次即将发生的跳转序号：
+			// 首次跳转时 via 里只有初始请求（len=1）。net/http 在 CheckRedirect 返回
+			// nil 之后才发下一个请求，所以在这里拒绝就是「第 max+1 次跳转前拒绝」，
+			// max_redirects=N 恰好允许 N 次跳转、共发出 N+1 个请求。
+			jump := len(via)
+			if jump > opts.maxRedirects {
 				return fmt.Errorf("重定向次数过多（超过 %d 次）", opts.maxRedirects)
 			}
 			if err := validateHTTPV2URL(next.URL, allowPrivate, guard, "禁止跳转到"); err != nil {
 				return err
 			}
+			redirects = jump
 			return nil
 		},
 	}
@@ -410,24 +435,37 @@ func runHTTPProbeV2(ctx context.Context, job model.Job, allowPrivate bool, guard
 
 // newHTTPV2Transport 构造 v2 传输层：禁用环境代理、按 IP 拨号、按需跳过证书校验。
 //
+// v2 统一只用 HTTP/1.1 计时：h2 的流控、多路复用与连接复用会让「一次探测 = 一次
+// 握手 + 一次响应」的阶段互斥计时失真（首字节回调时机不再与连接建立对应），
+// 因此显式关闭 h2——TLSNextProto 置为非 nil 空 map 是 net/http 文档化的关闭方式
+// （留 nil 时它会在可用时自动启用 h2），并把 ALPN 固定为 http/1.1。
+// 结果里的 protocol 字段因此如实为 HTTP/1.1。
+//
 // DisableCompression 让 bytes/bps 反映线上传输的字节数（自动 gzip 解压会把
 // 下载量记成解压后的体积，速率也随之虚高）；任务显式设置了 Accept-Encoding 时
 // 行为仍然一致——由调用方自行决定是否接受压缩响应。
 func newHTTPV2Transport(insecure bool, dialer *httpV2Dialer) *http.Transport {
-	transport := &http.Transport{
+	tlsConfig := &tls.Config{
+		// 只声明 http/1.1：服务器即使支持 h2（含 ALPN 协商）也按 1.1 服务。
+		NextProtos: []string{"http/1.1"},
+	}
+	if insecure {
+		// 只跳过证书链/主机名校验，其余（版本、SNI）保持默认。
+		tlsConfig.InsecureSkipVerify = true //nolint:gosec // 由任务参数显式开启
+	}
+	return &http.Transport{
 		// 与 v1 同口径：环境代理会自行解析目标并连接，绕过按解析 IP 做的 SSRF 校验。
-		Proxy:              nil,
-		ForceAttemptHTTP2:  true,
+		Proxy: nil,
+		// 非 nil 空 map：禁用 HTTP/2（nil 会让 net/http 自动启用）。
+		TLSNextProto:       map[string]func(string, *tls.Conn) http.RoundTripper{},
+		TLSClientConfig:    tlsConfig,
 		DisableCompression: true,
 		// 关闭连接复用：每跳都重新拨号，阶段互斥计时与 SSRF 校验才是逐跳真实的。
 		DisableKeepAlives: true,
 		DialContext:       dialer.DialContext,
+		// 响应头上限 256KB：异常/恶意服务端的超大响应头直接报错，不把内存吃满。
+		MaxResponseHeaderBytes: httpV2MaxResponseHeaderBytes,
 	}
-	if insecure {
-		// 只跳过证书链/主机名校验，其余（版本、SNI）保持默认。
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // 由任务参数显式开启
-	}
-	return transport
 }
 
 // httpV2Dialer 先解析（可指定 DNS 服务器）并校验目标 IP，再按 IP 拨号，
@@ -540,18 +578,23 @@ func resolveHTTPV2ViaDNS(ctx context.Context, dialAddr, host string, timeout tim
 	return nil, fmt.Errorf("DNS 服务器未返回可用地址: %s", host)
 }
 
-// validateHTTPV2URL 校验一跳目标：协议必须是 http(s)，字面 IP 必须过 SSRF 判定。
-// 域名目标的解析结果由 httpV2Dialer 在拨号时校验（每一跳都会重新拨号）。
+// validateHTTPV2URL 校验一跳目标：不含 userinfo、协议必须是 http(s)、字面 IP
+// 必须过 SSRF 判定。域名目标的解析结果由 httpV2Dialer 在拨号时校验（每一跳都会
+// 重新拨号）。
 func validateHTTPV2URL(target *url.URL, allowPrivate bool, guard httpV2Guard, action string) error {
 	if target == nil {
 		return errors.New("重定向目标为空")
 	}
+	// 带凭据的地址（含重定向目标）一律拒绝：用户名/密码会随请求发出并泄露到结果里。
+	if target.User != nil {
+		return errors.New(httpV2UserinfoBlocked)
+	}
 	if target.Scheme != "http" && target.Scheme != "https" {
-		return fmt.Errorf("安全策略拦截：%s非 http(s) 地址 (%s)", action, target.Redacted())
+		return fmt.Errorf("安全策略拦截：%s非 http(s) 地址 (%s)", action, httpV2URLString(target))
 	}
 	host := target.Hostname()
 	if host == "" {
-		return fmt.Errorf("无效的目标地址：%s", target.Redacted())
+		return fmt.Errorf("无效的目标地址：%s", httpV2URLString(target))
 	}
 	if allowPrivate {
 		return nil
@@ -560,6 +603,22 @@ func validateHTTPV2URL(target *url.URL, allowPrivate bool, guard httpV2Guard, ac
 		return fmt.Errorf("安全策略拦截：%s私有或云元数据地址 (%s)", action, ip.String())
 	}
 	return nil
+}
+
+// httpV2URLString 输出 URL 文本，且一律去掉 userinfo。
+//
+// 结果里的 url/final_url 会被服务端展示甚至分享：即使某条上游路径漏拦了带凭据的
+// 地址，也不能把用户名/密码写进结果。
+func httpV2URLString(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
+	if target.User == nil {
+		return target.String()
+	}
+	clone := *target
+	clone.User = nil
+	return clone.String()
 }
 
 // readHTTPV2Body 按上限读取正文，返回下载统计与正文摘要取样。
@@ -671,8 +730,11 @@ func buildHTTPV2Report(report HTTPReportV2, resp *http.Response, opts httpV2Opti
 }
 
 // collectHTTPV2Headers 输出全量响应头：名称小写、同名多值按响应顺序保留、
-// 按名称排序（保证结果可比对）。set-cookie 的值只保留存在性（"***"）：
-// Cookie 内容属于凭据，不应出现在拨测结果与分享页里。
+// 按名称排序（保证结果可比对）。
+//
+// 可能携带凭据的头只保留存在性（值统一为 "***"）：Cookie、鉴权令牌、API key 等
+// 内容不应出现在拨测结果与分享页里。除具名单之外，名称里含 token/secret/session
+// 的头同样脱敏，避免新出现的凭据类头（x-csrf-token、x-session-id…）漏网。
 func collectHTTPV2Headers(header http.Header) []HTTPHeader {
 	names := make([]string, 0, len(header))
 	for name := range header {
@@ -682,13 +744,29 @@ func collectHTTPV2Headers(header http.Header) []HTTPHeader {
 	out := make([]HTTPHeader, 0, len(names))
 	for _, name := range names {
 		for _, value := range header.Values(name) {
-			if name == "set-cookie" {
+			if httpV2HeaderNeedsMask(name) {
 				value = "***"
 			}
 			out = append(out, HTTPHeader{Name: name, Value: value})
 		}
 	}
 	return out
+}
+
+// httpV2HeaderNeedsMask 判断响应头是否必须脱敏（不区分大小写）。
+func httpV2HeaderNeedsMask(name string) bool {
+	name = strings.ToLower(name)
+	switch name {
+	case "set-cookie", "set-cookie2",
+		"authorization", "proxy-authorization",
+		"www-authenticate", "proxy-authenticate",
+		"x-api-key", "api-key",
+		"x-auth-token", "x-amz-security-token":
+		return true
+	}
+	return strings.Contains(name, "token") ||
+		strings.Contains(name, "secret") ||
+		strings.Contains(name, "session")
 }
 
 // httpV2RequestError 把请求失败的错误精简为可读原因，但保留安全拦截的原始文案：
@@ -839,6 +917,10 @@ func (t *httpV2Trace) serverIP() string {
 //	ttfb     = 首跳建连/握手完成到首个响应字节
 //	redirect = 首跳首个响应字节到最终响应首个字节（无跳转时为 0）
 //	download = 最终响应首个字节到读取结束
+//
+// 时间戳由多个 goroutine 写入，也可能因为时钟校正（NTP/虚拟机迁移）向前或向后
+// 跳动，所以每个边界都先钳到 [起点, 结束]，对乱序边界按「段长 0」处理：
+// 这样每段都非负、且总和严格等于 total（total 就是各段之和），不会出现倒挂的负值。
 func (t *httpV2Trace) finalize(start, end time.Time) HTTPV2Timings {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -847,43 +929,61 @@ func (t *httpV2Trace) finalize(start, end time.Time) HTTPV2Timings {
 	if origin.IsZero() {
 		origin = start
 	}
+	if origin.IsZero() {
+		origin = end
+	}
+	if end.Before(origin) {
+		end = origin
+	}
+
+	// boundary 是上一段的结束时刻（也是下一段的起点），它只会向 end 单调推进。
+	boundary := origin
+	advance := func(ts time.Time) float64 {
+		switch {
+		case ts.Before(boundary):
+			// 乱序/回拨的时间戳：不推进边界，本段计 0。
+			return 0
+		case ts.After(end):
+			ts = end
+		}
+		ms := durationMs(ts.Sub(boundary))
+		boundary = ts
+		return ms
+	}
 
 	var timings HTTPV2Timings
-
-	// 各段用「上一段的结束时刻」作为起点首尾相接，保证不重叠、不重不漏：
+	// 各段用「上一段的结束时刻」作为起点首尾相接，保证不重叠、不重不漏。
 	// dns 的起点是整个请求的起点，它顺带吸收了发起请求到开始解析之间的一点点开销。
-	base := origin
-	if t.dnsSet && t.dnsDone.After(origin) {
-		timings.DNS = durationMs(t.dnsDone.Sub(origin))
-		base = t.dnsDone
+	if t.dnsSet {
+		timings.DNS = advance(t.dnsDone)
 	}
-	if t.connSet && t.connDone.After(base) {
-		timings.Connect = durationMs(t.connDone.Sub(base))
-		base = t.connDone
+	if t.connSet {
+		timings.Connect = advance(t.connDone)
 	}
-	if t.tlsSet && t.tlsDone.After(base) {
-		timings.TLS = durationMs(t.tlsDone.Sub(base))
-		base = t.tlsDone
+	if t.tlsSet {
+		timings.TLS = advance(t.tlsDone)
 	}
 
 	firstByte := end
 	if len(t.hopFirstByte) > 0 {
 		firstByte = t.hopFirstByte[0]
 	}
-	ttfb := durationMs(firstByte.Sub(base))
-	if ttfb < 0 {
-		ttfb = 0
-	}
-	timings.TTFB = ttfb
+	timings.TTFB = advance(firstByte)
 
-	lastByte := firstByte
 	if len(t.hopFirstByte) > 1 {
-		lastByte = t.hopFirstByte[len(t.hopFirstByte)-1]
-		timings.Redirect = durationMs(lastByte.Sub(firstByte))
+		// 多跳：取后续跳首字节时刻的最大值（容忍乱序）作为 redirect 段的结束。
+		last := t.hopFirstByte[1]
+		for _, ts := range t.hopFirstByte[2:] {
+			if ts.After(last) {
+				last = ts
+			}
+		}
+		timings.Redirect = advance(last)
 	}
-	if end.After(lastByte) {
-		timings.Download = durationMs(end.Sub(lastByte))
-	}
-	timings.Total = durationMs(end.Sub(origin))
+	timings.Download = advance(end)
+
+	// total 直接由各段求和得出，保证 sum == total 严格相等（而不是近似）。
+	timings.Total = timings.DNS + timings.Connect + timings.TLS +
+		timings.TTFB + timings.Redirect + timings.Download
 	return timings
 }
