@@ -34,7 +34,7 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 | `probe.dns.v2` | 指定 DNS 服务器、ANY 查询、结构化记录（`type/name/value/ttl/priority`） |
 | `probe.ping.v2` | 逐包明细（`seq/rtt_ms/ttl`）与标准差（`stddev_ms`） |
 | `probe.http.v2` | `method`/`headers`/`cookie`/`dns_server`/`insecure`/跳转控制/`download_bytes`/全量响应头，以及阶段互斥计时（`phases_exclusive`，按 HTTP/1.1 测量） |
-| `probe.mtr.v1` | MTR 逐跳统计（`kind=mtr`，v1 仅 ICMP）；**只有平台与本机 ICMP 权限都可用时才上报**，否则服务端不下发 |
+| `probe.mtr.v1` | MTR 逐跳统计（`kind=mtr`，v1 仅 ICMP）；**只有平台实现且本机原始 ICMP 套接字可用时才上报**（非特权 ICMP 不算），否则服务端不下发 |
 
 `-diag` 与启动日志都会打印当前二进制上报的能力列表。
 
@@ -92,18 +92,24 @@ Agent 通过 HTTPS **主动长轮询**接收服务端下发的网络探测与节
 
 **整体时长**约 `rounds × min(interval_ms, 剩余任务时间)`，始终受任务超时约束，任务取消即立刻停止（已发出的探测照实计数，未发出的不计为丢包）。因此 `rounds` 回传的是**实际执行轮数**，可能小于请求值。
 
-**权限与 Socket 选择**：MTR 的价值全在 Time Exceeded，而 Linux 的非特权 ICMP（`udp4`/`udp6` "ping" socket）只会把 Echo Reply 交付用户态（时间超时报文进内核错误队列，`x/net/icmp` 读不到）。因此顺序是**原始套接字优先**（需要 `CAP_NET_RAW` / root）、失败才降级到非特权 socket：降级后中间跳基本收不到响应，结果会如实体现为中间跳 `loss_pct=100`、仅目标跳有延迟。两者都创建失败时返回明确文案（提示 `CAP_NET_RAW` 或 `net.ipv4.ping_group_range`，并建议 `mnagent -diag` 检查）。`-diag` 会额外打印一行「MTR 逐跳」可用性。
+**权限与 Socket 选择**：MTR 的价值全在 Time Exceeded，而 Linux 的非特权 ICMP（`udp4`/`udp6` "ping" socket）只会把 Echo Reply 交付用户态（时间超时报文进内核错误队列，`x/net/icmp` 读不到）。因此**原始套接字（需要 `CAP_NET_RAW` / root）是完整能力的唯一实现**，非特权 socket 只保留给本地 CLI 诊断：
+
+- **服务端任务（严格）**：任务到达时若原始套接字创建失败，直接返回明确中文错误（提示 `CAP_NET_RAW` / root 与 `mnagent -diag`），**绝不静默降级**——降级后中间跳恒为丢包，却仍声称是完整的逐跳结果。这类探针也不会被选中，因为 `probe.mtr.v1` 只在原始套接字可用时上报。
+- **本地 CLI（允许降级）**：`mnagent -probe-target 8.8.8.8 -probe-kind mtr` 在无原始套接字权限时以非特权模式运行，并在标题下打印「本机无原始 ICMP 套接字权限：以非特权模式运行，中间跳不可见（仅目标跳可测）」，结果会如实体现为中间跳 `loss_pct=100`、仅目标跳有延迟。
+- 两种套接字都创建失败时同样给出明确文案（提示 `CAP_NET_RAW` 或 `net.ipv4.ping_group_range`，并建议 `mnagent -diag` 检查）。
+
+`-diag` 的「MTR 逐跳」一行区分三态：🟢 原始套接字正常（已上报 `probe.mtr.v1`）、🟡 仅目标跳可见（无原始套接字权限，不上报能力，仅本地 CLI 可降级）、⚪️ 不可用（平台或权限都不支持）。
 
 **平台支持矩阵**：
 
-| 平台 | 支持情况 | 说明 |
-| :--- | :--- | :--- |
-| Linux | ✅ 完整 | 原始 ICMP 套接字（`CAP_NET_RAW`/root）；无权限时降级为非特权 ICMP（仅目标跳可测） |
-| macOS | ✅ 完整 | 原始 ICMP 套接字；`x/net/icmp` 在该平台自动剥掉 IP 头（`IP_STRIPHDR`），解析口径与 Linux 一致 |
-| Windows | ❌ 暂不支持 | 返回「当前平台暂不支持 MTR」且**不上报** `probe.mtr.v1` |
-| 其它 | ❌ 暂不支持 | 同上 |
+| 平台 | 支持情况 | 上报 `probe.mtr.v1` | 说明 |
+| :--- | :--- | :--- | :--- |
+| Linux | ✅ 完整 | 原始 ICMP 套接字可用时 | 安装脚本生成的 systemd 单元带 `AmbientCapabilities=CAP_NET_RAW`，正常安装即满足；无该权限时不上报，服务端不下发，本地 CLI 仍可降级验证（仅目标跳） |
+| macOS | ✅ 完整（推断） | 原始 ICMP 套接字可用时 | 同一套原始套接字代码；`x/net/icmp` 在该平台自动剥掉 IP 头（`IP_STRIPHDR`），解析口径与 Linux 一致 |
+| Windows | ❌ 暂不支持 | ❌ 从不上报 | 返回「当前平台暂不支持 MTR」 |
+| 其它 | ❌ 暂不支持 | ❌ 从不上报 | 同上 |
 
-**能力上报与实际可用一致**：启动时探测一次本机能否创建 ICMP 套接字，只有能创建（且平台在支持列表内）才上报 `probe.mtr.v1`；否则服务端不会下发 `mtr` 任务，探针侧也会回「当前平台暂不支持 MTR」/套接字错误。
+**能力上报与完整能力一致**：启动时只探测**原始** ICMP 套接字能否创建（平台还需在支持列表内），可用才上报 `probe.mtr.v1`；非特权 ICMP 可用但原始套接字不可用时**不上报**（否则服务端会下发只产出「只有目标跳」的任务）。
 
 **SSRF 与安全**：与 ping/trace 同口径——目标先解析为 IP，再按私网/回环/链路本地/CGNAT/云元数据段拦截（`-allow-private-probes` 可放行）；所有探测都发往这个已校验的 IP，跳 IP 只来自 ICMP 报文的来源地址。
 
