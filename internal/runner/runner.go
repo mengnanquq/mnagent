@@ -138,7 +138,7 @@ func buildMiaospeedResult(output string, data json.RawMessage, errText string, e
 	return res
 }
 
-// runProbeJob 执行 ping/tcping/http/dns 探针并映射为统一结果。
+// runProbeJob 执行 ping/tcping/http/dns/mtr 探针并映射为统一结果。
 func (r *Runner) runProbeJob(ctx context.Context, job model.Job, kind string) runResult {
 	runCtx, cancel := context.WithTimeout(ctx, job.Timeout())
 	defer cancel()

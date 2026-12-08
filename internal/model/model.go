@@ -36,7 +36,7 @@ type Job struct {
 
 	DNS      *DNSOptions  `json:"dns,omitempty"`      // dns 探针 v2 参数（未设置或 server 为空时走旧解析路径）
 	HTTP     *HTTPOptions `json:"http,omitempty"`     // http 探针 v2 参数（为 nil 时走旧路径）
-	MTR      *MTROptions  `json:"mtr,omitempty"`      // mtr 探针参数（本次仅定义，尚未实现）
+	MTR      *MTROptions  `json:"mtr,omitempty"`      // mtr 探针参数（v1 仅 ICMP 逐跳统计）
 	Features []string     `json:"features,omitempty"` // 服务端要求的特性名，仅供日志与兼容判定，agent 可忽略
 }
 
@@ -66,8 +66,10 @@ type HTTPOptions struct {
 	ExpectStatus   []int `json:"expect_status,omitempty"`
 }
 
-// MTROptions 是 mtr 探针参数。与 HTTPOptions 一样，本次只定义契约，
-// 实现（C1）完成前不得上报 probe.mtr.v1。
+// MTROptions 是 mtr 探针参数（服务端 backend-plan §3.1）。
+// 数值缺省为 10 轮 / 1000ms / 30 跳，探针侧会再夹一次区间；
+// v1 只支持 ICMP，Protocol 非空且不是 icmp 时直接报错，不会静默降级。
+// 探针只有平台与权限都可用时才上报 probe.mtr.v1。
 type MTROptions struct {
 	Rounds     int    `json:"rounds,omitempty"`
 	IntervalMS int64  `json:"interval_ms,omitempty"`

@@ -36,6 +36,7 @@ const (
 	KindTCPing = "tcping"
 	KindHTTP   = "http"
 	KindDNS    = "dns"
+	KindMTR    = "mtr" // ICMP 逐跳统计（v1 只有 ICMP 模式）
 )
 
 // 探针默认参数与上限。
@@ -143,7 +144,7 @@ func ProbeKind(job model.Job) string {
 // isProbeKind 判断是否为进程内探针（非 nexttrace）。
 func IsProbeKind(kind string) bool {
 	switch kind {
-	case KindPing, KindTCPing, KindHTTP, KindDNS:
+	case KindPing, KindTCPing, KindHTTP, KindDNS, KindMTR:
 		return true
 	default:
 		return false
@@ -261,6 +262,9 @@ func RunProbe(ctx context.Context, job model.Job, allowPrivate bool) (Outcome, e
 	case KindDNS:
 		report, err := DNSProbe(ctx, job, allowPrivate)
 		return marshalProbe(report, err)
+	case KindMTR:
+		report, err := MTRProbe(ctx, job, allowPrivate)
+		return marshalProbe(report, err)
 	default:
 		return Outcome{}, fmt.Errorf("未知探针类型：%s", job.Kind)
 	}
@@ -292,6 +296,12 @@ func summarizeProbe(report any) string {
 		return fmt.Sprintf("http %s：%d，总耗时 %.0f ms，下载 %d 字节", r.URL, r.Status, r.Timings.Total, r.Download.Bytes)
 	case DNSReport:
 		return fmt.Sprintf("dns %s %s：%d 条记录", r.Host, r.Type, len(r.Records))
+	case MTRReport:
+		reached := "未到达目标"
+		if r.Reached {
+			reached = "已到达目标"
+		}
+		return fmt.Sprintf("mtr %s：%d 轮 / %d 跳，%s", r.Target, r.Rounds, len(r.Hops), reached)
 	default:
 		return ""
 	}
