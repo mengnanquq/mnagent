@@ -34,10 +34,9 @@ func TestImplementedCapabilities(t *testing.T) {
 			t.Fatalf("已实现的能力 %s 未上报", name)
 		}
 	}
-	for _, name := range []string{FeatureMTRv1} {
-		if supportsFeature(name) {
-			t.Fatalf("未实现的 %s 不应上报", name)
-		}
+	// probe.mtr.v1 还取决于平台与本机权限：不可用时不得上报（见 TestMTRCapabilityMatchesSupport）。
+	if !MTRSupported() && supportsFeature(FeatureMTRv1) {
+		t.Fatalf("MTR 不可用时不得上报 %s", FeatureMTRv1)
 	}
 }
 
